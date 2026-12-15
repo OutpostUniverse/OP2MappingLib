@@ -15,6 +15,7 @@
 //   TileNet    the tile of each open cell, given its neighbours and the sketch.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -24,17 +25,24 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace om::nn {
 
 // ---------------------------------------------------------------------------
-// Deterministic math (plain + and *, no library calls besides sqrt and ldexp,
-// which are exact).
+// Deterministic math (plain + and *, no library calls besides sqrt; ldexp and
+// frexp, which are exact, only at the ends of the range).
 
 double detExp(double x);
+/// v[i] = detExp(v[i]) for i < n: the same bits, vectorised (softmax).
+void detExpRow(double* v, int n);
 double detLog(double x);    ///< natural log, x > 0
 float detErf(float x);
+
+/// The vector path the hot loops take in this build on this CPU, with the
+/// compiler, e.g. "AVX2 (run-time choice), clang-cl 19.1.0, x64" (for OM_MAPGEN_TIMES).
+std::string vectorPath();
 
 // ---------------------------------------------------------------------------
 // Threads
@@ -53,6 +61,28 @@ public:
     /// where waking the workers costs more than it saves.
     void setSerial(bool serial) { serial_ = serial; }
     bool serial() const { return serial_; }
+    /// While set, the 1x1 and stride-k convolutions run as int8 products
+    /// (quality fast and sketch); otherwise in float (quality good).
+    void setInt8(bool on) { int8_ = on; }
+    bool int8() const { return int8_; }
+    /// While set, the networks may run on the GPU (builds with OP2MAPLIB_GPU,
+    /// see gpu.hpp); the results are the same.
+    void setGpu(bool on) { gpu_ = on; }
+    bool gpu() const { return gpu_; }
+    /// Network runs of this generator call (oml#22): where each ran (GPU or
+    /// CPU). A pool made for a piece of the work (a thread of a parallel
+    /// stage) counts into its parent's counters (shareCounts).
+    struct Counts {
+        std::atomic<long> gpu{0}, cpu{0};
+    };
+    void countRun(bool onGpu) { ++(onGpu ? counts_->gpu : counts_->cpu); }
+    const Counts& counts() const { return *counts_; }
+    /// Takes over the parent's settings (int8, GPU) and counts into its counters.
+    void follow(const Pool& parent) {
+        int8_ = parent.int8_;
+        gpu_ = parent.gpu_;
+        counts_ = parent.counts_;
+    }
 
     /// Makes the pool serial for jobs below `work` units while in scope.
     struct SerialBelow {
@@ -66,25 +96,75 @@ public:
 
 private:
     void work(int id);
+    /// Claims the next item of round `round`; false when the round has none left
+    /// (or is over). Round and item share one atomic, so a late worker can
+    /// never take an item of a newer round with the old job.
+    bool claim(uint32_t round, int n, int& item);
     std::vector<std::thread> workers_;
     std::mutex m_;
-    std::condition_variable start_, done_;
-    const std::function<void(int)>* job_ = nullptr;
-    int n_ = 0, next_ = 0, busy_ = 0;
-    uint64_t round_ = 0;
-    bool stop_ = false;
+    std::condition_variable start_;
+    // Published before the round: job and item count.
+    std::atomic<const std::function<void(int)>*> job_{nullptr};
+    std::atomic<int> n_{0};
+    std::atomic<uint64_t> ticket_{0};   ///< round << 32 | next item
+    std::atomic<int> finished_{0};      ///< items done in the current round
+    std::atomic<int> sleepers_{0};
+    std::atomic<bool> stop_{false};
     bool serial_ = false;
+    bool int8_ = false;
+    bool gpu_ = false;
+    Counts ownCounts_;
+    Counts* counts_ = &ownCounts_;
 };
 
 // ---------------------------------------------------------------------------
 // Tensors
 
+/// Memory of large buffers (1 MiB and more) straight from the system and back
+/// to it when freed (Linux: mmap). The C library would keep freed blocks in
+/// one heap per thread, so with many threads the process held on to every
+/// tensor size it ever had. Values are not affected.
+void* bigAlloc(size_t bytes);
+void bigFree(void* p, size_t bytes) noexcept;
+/// Keep up to `bytes` of freed large blocks for reuse (at least 16 MiB);
+/// the highest wish holds until bigRelease.
+void bigKeep(size_t bytes) noexcept;
+/// Returns the freed blocks kept for reuse to the system.
+void bigRelease() noexcept;
+
+template <class T>
+struct BigAllocator {
+    using value_type = T;
+    BigAllocator() = default;
+    template <class U>
+    BigAllocator(const BigAllocator<U>&) noexcept {}
+    T* allocate(size_t n) { return static_cast<T*>(bigAlloc(n * sizeof(T))); }
+    /// Without a value the elements stay uninitialised (Act(..., Uninit)).
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        if constexpr (sizeof...(A) == 0)
+            ::new (static_cast<void*>(p)) U;
+        else
+            ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+    }
+    void deallocate(T* p, size_t n) noexcept { bigFree(p, n * sizeof(T)); }
+    template <class U>
+    bool operator==(const BigAllocator<U>&) const noexcept { return true; }
+    template <class U>
+    bool operator!=(const BigAllocator<U>&) const noexcept { return false; }
+};
+using Floats = std::vector<float, BigAllocator<float>>;
+
 /// Activations: C x H x W floats, row-major per channel.
 struct Act {
     int c = 0, h = 0, w = 0;
-    std::vector<float> v;
+    Floats v;
     Act() = default;
     Act(int channels, int height, int width) : c(channels), h(height), w(width), v(size_t(channels) * height * width, 0.f) {}
+    /// For outputs the caller writes in full: no zeroing first (a serial pass
+    /// over the whole tensor, a good part of the network time on large maps).
+    struct Uninit {};
+    Act(int channels, int height, int width, Uninit) : c(channels), h(height), w(width), v(size_t(channels) * height * width) {}
     float* ch(int i) { return v.data() + size_t(i) * h * w; }
     const float* ch(int i) const { return v.data() + size_t(i) * h * w; }
     size_t plane() const { return size_t(h) * w; }
@@ -119,6 +199,17 @@ struct Conv {             ///< dense convolution, k x k, stride 1 (same padding)
     int cin = 0, cout = 0, k = 1, stride = 1;
     const float* w = nullptr;   ///< cout x cin x k x k
     const float* b = nullptr;
+    /// For the 1x1 and the stride-k case: w with each block of 4 output rows
+    /// interleaved, packed once at load (see gemm in net.cpp).
+    std::vector<float> packed;
+    /// int8 weights (as int16, rows of jn rounded up to even) with a scale per
+    /// output row, and the same packed in blocks like `packed` (pairs of j).
+    std::vector<int16_t> qw, qwp;
+    std::vector<float> qs;
+    /// k x k (stride 1) only: may run as int8 (one scale for the whole input).
+    /// Off for the tile network's sketch part, whose values must not depend
+    /// on the block it is computed in.
+    bool int8 = true;
     void load(const Weights& wt, const std::string& name, int in, int out, int kernel, int strideK = 1);
     Act operator()(const Act& x, Pool& pool) const;
 };
@@ -133,10 +224,13 @@ struct Sep {              ///< x + c(gelu(b(dw5(norm(x)))))
 
 /// GroupNorm with 8 groups and affine weights (eps 1e-5), in place.
 void groupNorm(Act& x, const float* gamma, const float* beta, Pool& pool);
+/// Mean and 1 / deviation of the 8 groups of `channels` planes of P floats,
+/// as groupNorm computes them (the GPU path uses it on shared memory).
+void groupStatsOf(const float* x, int channels, size_t P, Pool& pool, double* mean, double* inv);
 /// Exact GELU (erf form), in place.
 void gelu(Act& x, Pool& pool);
 /// Nearest-neighbour upsampling by 2, added onto `into` (into += up(x)).
-void addUp2(Act& into, const Act& x);
+void addUp2(Act& into, const Act& x, Pool& pool);
 
 /// The U-net body both networks share: v1 -> d1 -> h1 -> d2 -> h2, back up
 /// through u2/h3 and u1/v2, then GroupNorm.
@@ -159,6 +253,9 @@ struct SketchNet {
     void load(const Weights& wt);
     void run(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone,
              Act& wallLogits, Act& groundLogits, Pool& pool) const;
+    /// run on the CPU only (run may use the GPU, see gpu.hpp).
+    void runCpu(int h, int w, const int32_t* wall, const int32_t* ground, const int32_t* zone, Act& wallLogits,
+                Act& groundLogits, Pool& pool) const;
 };
 
 /// The tile network (smodell). Inputs per cell: tile 0..V+1 (V = open, V+1 =
@@ -175,6 +272,8 @@ struct TileNet {
     /// The body's output for an h x w window. `pos` (borderPlanes of the whole
     /// map, reach 12) and `sketch` are cut to the window.
     Act features(int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, Pool& pool) const;
+    /// features on the CPU only (features may use the GPU, see gpu.hpp).
+    Act featuresCpu(int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, Pool& pool) const;
     /// Logits (V per cell) of the cells `idx` (row-major indices into the window).
     void project(const Act& features, const std::vector<int>& idx, std::vector<float>& logits, Pool& pool) const;
     void run(int h, int w, const int32_t* tiles, const Act& pos, const Act& sketch, const std::vector<int>& idx,

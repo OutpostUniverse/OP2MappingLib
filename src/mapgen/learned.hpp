@@ -17,6 +17,7 @@
 #include "generate.hpp"
 #include "net.hpp"
 
+#include <cstdlib>
 #include <exception>
 #include <functional>
 
@@ -57,6 +58,13 @@ struct Cancelled : std::exception {
 /// Progress report 0..1; returns false to cancel.
 using ProgressFn = std::function<bool(double)>;
 
+/// Measuring only (oml#15): an environment variable `name` overrides a round
+/// count or window size of the learned generator; unset leaves `def`.
+inline int tuneKnob(const char* name, int def) {
+    const char* e = std::getenv(name);
+    return e && *e ? std::atoi(e) : def;
+}
+
 /// The sketch of a map: walls and grounds at half resolution, plus the zones.
 struct Sketch {
     Grid<int32_t> wall;      ///< (w/2, h/2): 0 none, 1..8 fall direction E, SE, S, SW, W, NW, N, NE
@@ -68,6 +76,16 @@ struct Sketch {
     struct Site { int y, x, size; bool lava; int r; };
     std::vector<Site> volcanoes;
 };
+
+/// A finished sketch as a sketch-only result keeps it (om_mapgen_paint_learned).
+struct LearnedSketch {
+    Sketch sketch;
+    Params params;     ///< the settings it was drawn with
+    bool int8 = true;  ///< drawn with the int8 networks (quality sketch / fast) or float (good)
+};
+
+/// Same settings in every field (the learned generator's sketch and map depend on them).
+bool sameParams(const Params& a, const Params& b);
 
 /// Draws the sketch (Python: skizze). Width and height must be multiples of 8.
 Sketch drawSketch(const LearnedModel& m, const Params& p, nn::Pool& pool, const ProgressFn& progress);

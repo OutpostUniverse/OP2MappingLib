@@ -35,6 +35,9 @@ Field field(Params& p, const char* key) {
     if (k == "roughness") return {&p.roughness};
     if (k == "spawns") return {nullptr, &p.spawns};
     if (k == "spawn_clearance") return {nullptr, &p.spawnClearance};
+    if (k == "spawn_margin") return {nullptr, &p.spawnMargin};
+    if (k == "spawn_layout") return {nullptr, &p.spawnLayout};
+    if (k == "spawn_fairness") return {&p.spawnFairness};
     if (k == "cliffs") return {&p.cliffs};
     if (k == "ramps") return {nullptr, &p.ramps};
     if (k == "volcanoes") return {nullptr, &p.volcanoes};
@@ -64,6 +67,7 @@ Field field(Params& p, const char* key) {
     if (k == "cracks") return {&p.cracks};
     if (k == "debris") return {&p.debris};
     if (k == "gradient") return {nullptr, &p.gradient};
+    if (k == "device") return {nullptr, &p.device};
     if (k == "gradient_ground_start") return {nullptr, &p.gradientGround[0]};
     if (k == "gradient_ground_end") return {nullptr, &p.gradientGround[1]};
     if (k == "gradient_terrain_start") return {&p.gradientTerrain[0]};
@@ -239,6 +243,7 @@ OM_API double OM_CALL om_mapgen_stat(const om_mapgen_result* result, const char*
     if (k == "details") return r.detailShare;
     if (k == "rivers") return r.riverShare;
     if (k == "connected") return r.connected ? 1 : 0;
+    if (k == "unknown_pairs") return r.unknownPairs;
     const auto& z = r.zones;
     if (k == "mountains") return z.mountains;
     if (k == "mountains_leaky") return z.leaky;

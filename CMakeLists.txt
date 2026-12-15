@@ -44,7 +44,15 @@ set(OP2MAPLIB_SOURCES
     src/mapgen/paths.cpp
     src/mapgen/relief.cpp
     src/mapgen/shape.cpp
+    src/mapgen/resources.cpp
 )
+
+# Optional GPU path of the learned generator (Vulkan compute, prototype, oml#19):
+# needs the Vulkan headers to build; the loader is opened at run time.
+option(OP2MAPLIB_GPU "Build the Vulkan GPU path of the learned generator (prototype)" OFF)
+if(OP2MAPLIB_GPU)
+    list(APPEND OP2MAPLIB_SOURCES src/mapgen/gpu.cpp)
+endif()
 
 if(OP2MAPLIB_BUILD_SHARED)
     add_library(op2maplib SHARED ${OP2MAPLIB_SOURCES})
@@ -62,6 +70,20 @@ if(OP2MAPLIB_BUILD_SHARED)
 else()
     add_library(op2maplib STATIC ${OP2MAPLIB_SOURCES})
     target_compile_definitions(op2maplib PUBLIC OP2MAPLIB_STATIC)
+endif()
+
+if(OP2MAPLIB_GPU)
+    find_path(OP2MAPLIB_VULKAN_INCLUDE vulkan/vulkan.h)
+    if(NOT OP2MAPLIB_VULKAN_INCLUDE)
+        message(FATAL_ERROR "OP2MAPLIB_GPU needs the Vulkan headers (vulkan/vulkan.h)")
+    endif()
+    target_include_directories(op2maplib PRIVATE ${OP2MAPLIB_VULKAN_INCLUDE})
+    target_compile_definitions(op2maplib PRIVATE OM_GPU)
+    target_link_libraries(op2maplib PRIVATE ${CMAKE_DL_LIBS})
+    if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # Vulkan structs are set up as {sType} with the rest zeroed on purpose.
+        set_source_files_properties(src/mapgen/gpu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
 endif()
 
 target_include_directories(op2maplib PUBLIC
@@ -97,4 +119,18 @@ if(OP2MAPLIB_BUILD_TESTS)
         set_property(TARGET op2maplib_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     add_test(NAME blend COMMAND op2maplib_tests ${CMAKE_CURRENT_SOURCE_DIR}/profiles/op2.json)
+    # Resource placement (oml#25): reachability, building room, determinism, 64x64 .. 1024x512.
+    add_executable(op2maplib_resources_tests tests/resources_tests.cpp)
+    target_link_libraries(op2maplib_resources_tests PRIVATE op2maplib)
+    if(MSVC)
+        target_compile_options(op2maplib_resources_tests PRIVATE /W4 /utf-8)
+        set_property(TARGET op2maplib_resources_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    add_test(NAME resources COMMAND op2maplib_resources_tests ${CMAKE_CURRENT_SOURCE_DIR}/profiles/op2.json)
+    # Timing of the learned generator (not a test): bench_learned profiles/op2.json 256 256
+    add_executable(bench_learned tools/bench_learned.cpp)
+    target_link_libraries(bench_learned PRIVATE op2maplib)
+    # Quality figures (not a test): quality_learned profiles/op2.json 512 512 3
+    add_executable(quality_learned tools/quality_learned.cpp)
+    target_link_libraries(quality_learned PRIVATE op2maplib)
 endif()

@@ -190,6 +190,19 @@ om_blend_get_changes(map, changes, n);      /* cliff tiles with their cell types
   original maps), -1 for the greedy fallback.
 - Cliff cells become fixed, so painting next to a cliff never replaces it.
   Painting *over* it does.
+- **Ramps and wall ends**: painting ground across a wall leaves it cut off,
+  with rock pointing into the open. After applying the stroke, pass the cells
+  that were cliff and are ground now to `om_cliff_close_cut`
+  (`close_cliff_cut`, `BlendMap.CloseCliffCut`): the cliff cells within two
+  cells of the cut are solved again so both new ends finish cleanly (a ramp),
+  the rest of the wall stays as it is. Where that has no solution (a diagonal
+  wall cut straight across), the wall end recedes by up to two cells.
+
+```c
+/* removed[y * width + x] = 1 where the stroke turned a cliff cell into ground */
+int n = om_cliff_close_cut(map, removed, seed);
+om_blend_get_changes(map, changes, n);      /* re-solved cliff tiles, then blended ground */
+```
 
 ### Finding enclosed areas
 
@@ -259,11 +272,26 @@ C: `om_mapgen_settings_create`, `om_mapgen_set`, `om_mapgen_set_seed`,
 | `newterra` | landscape mode: a highland massif, mesas, dry riverbeds, one volcano |
 
 **Settings** (`set(key, value)`): `width`, `height` (16–1024; Outpost 2 wants
-powers of two), `roughness` (0–1), `symmetry` (none, mirror X, mirror Y,
-rot180, quad), `spawns`, `spawn_clearance`, `cliffs` (plateau share), `ramps`,
+powers of two and loads at most 1024 × 512), `roughness` (0–1), `symmetry` (none, mirror X, mirror Y,
+rot180, quad), `spawns`, `spawn_clearance`, `spawn_layout`, `spawn_margin`, `spawn_fairness`
+(see *Start positions* below), `cliffs` (plateau share), `ramps`,
 `volcanoes`, `lava_zone_tiles`, `smooth`, `vegetation_spacing`, `min_biome`,
 `details` (scatter, 0.5 ≈ the original maps), `landscape`, `rivers`, plus the
 seed. `set_mix({"mud": 0.5, "roc": 0.3, "san": 0.2})` replaces the mix.
+
+**Start positions.** `spawns` asks for that many starts (8 for an eight-player map), each
+fully free within `spawn_clearance` and all in one connected area. `spawn_layout` places them:
+
+| `spawn_layout` | placement |
+|---|---|
+| 0 spread (default) | far apart *and* away from the map edge: the edge counts double, so a start keeps at least half the player spacing from it; the best of several tries by spacing and equal surroundings (`spawn_fairness`, 0–1, default 0.5: weight of similar reachable ground around each start) |
+| 1 ring | evenly on an ellipse around the middle, each snapped to the nearest free cell (ignores symmetry) |
+| 2 classic | the picking before 0.4: farthest points only, so starts tend to sit on the edges and corners |
+
+`spawn_margin` is the least distance of a start to the edge (default -1 = a twelfth of the
+shorter side). With symmetry the starts are picked in the base half or quarter and mirrored;
+the mirror images count for the spacing, so `quad` with 8 spawns gives two mirrored starts
+per quarter. Spawns only steer the start positions -- the map tiles stay the same.
 
 **Features** are placed before the random layout: valley, mountain, plateau,
 clearing (kept free of cliffs and scatter), choke (a barrier with one gap).
@@ -307,7 +335,10 @@ a ground and a terrain (flat .. rugged) for each end. Details in
 [learned-generator.md](learned-generator.md).
 
 In C: `om_mapgen_model_load`, `om_mapgen_generate_learned`, `om_mapgen_get_sketch`;
-in .NET: `LearnedModel.LoadDefault()`, `MapGenSettings.GenerateLearned`. A
+in .NET: `LearnedModel.LoadDefault()`, `MapGenSettings.GenerateLearned`. To show
+the sketch first and paint the same map from it without drawing it again:
+`om_mapgen_paint_learned` (Python `MapGenerator.sketch_learned()` and
+`LearnedSketch.paint()`, .NET `MapGenSettings.SketchLearned` and `LearnedSketch.Paint`). A
 128×128 map takes 6–10 s. Details in [learned-generator.md](learned-generator.md).
 
 **Writing the result into a map:**
@@ -330,6 +361,69 @@ mirrored.
 
 **Speed**: most of a map takes milliseconds; cliffs cost about 50 ms per wall,
 so a canyon full of plateaus takes a few seconds.
+
+### Placing resources
+
+`om_resources_place` (any map: cell types, optional blocked cells and grounds, spawns) and
+`om_mapgen_place_resources` (a generated map, classic or learned) spread
+mining beacons (common and rare ore), magma vents and fumaroles over a map:
+
+```c
+om_resource_settings* rs = om_resource_settings_create();
+om_resource_set_seed(rs, map_seed);
+om_resource_set(rs, "ore_count", 12);        // per 128x128 cells
+om_resource_set(rs, "ore_cluster", 0.7);     // in fields rather than spread out
+om_resources* res = om_mapgen_place_resources(profile, map, rs, err, sizeof err);
+for (int i = 0; i < om_resources_count(res); ++i) {
+    om_resource r;
+    om_resources_get(res, i, &r);   // r.kind, r.x, r.y, r.yield (-1 = mission decides), r.sides, r.spawn
+}
+om_resources_free(res);
+om_resource_settings_free(rs);
+```
+
+Python: `sites, stats = generated_map.place_resources(profile, seed=s, ore_cluster=0.7)`
+or `op2maplib.place_resources(width, height, cell_types, spawns, blocked, seed, grounds, **settings)`.
+
+For a map loaded elsewhere (for example in the editor) the grounds come from
+its tile mapping table: `om_resource_tile_grounds(profile, mappings, count,
+out)` (Python `tile_grounds(profile, [(tileset, image), ...])`) gives the
+ground bits of every mapping entry, and each cell takes the entry of its
+mapping index.
+
+The rules hold for every site:
+
+- **Reachable**: its building window lies in the 4-connected passable region
+  of the first spawn (diagonal gaps do not count; maps 512 wide or wider wrap
+  in x). If the spawns do not reach each other, `spawns_connected` is 0.
+- **Room for the building**: Common/Rare Ore Mine, Magma Well and Geothermal
+  Plant are 2x1; with the one-cell border that is a 4x3 window of buildable
+  ground (fast/medium/slow passable or bulldozed: no cliff, wall, lava, tube,
+  rubble, nothing blocked such as lava-possible zones), with the site under
+  either of the building's cells (`sides` says which fit). Windows of
+  different sites never overlap, and no window touches a spawn's free circle
+  (`spawn_clearance`).
+- **Ground** (with grounds): a magma vent and both cells of its Magma Well
+  lie on rock or lava rock only; a fumarole and both cells of its Geothermal
+  Plant never touch sand. A cell's ground comes from its tile: fill and
+  decoration tiles their profile ground, transition tiles both grounds (a
+  rock/sand tile counts as sand), cliff tiles their family, other tiles of a
+  known tileset every ground that tileset holds; cells of unknown ground take
+  neither. Ore beacons have no ground rule. Kinds without room on their ground
+  show up in `missing` (and `fair_missing`).
+- **Fair** (default): every spawn first gets 2 common and 1 rare beacon (keys
+  `fair_*`) at a driving distance between `fair_min` and `fair_reach`, closer
+  to it than to any other spawn; spawns take turns, so no start takes
+  another's room. The rest follows `*_count`, `*_cluster` and `*_spacing`.
+- **Yield**: `ore_richness` picks bars (0 = mostly 1 bar, 0.5 = 2 on average,
+  1 = mostly 3); `ore_yield_by_mission` 1 leaves yield and variant at -1, so
+  the mission decides at run time (for example by difficulty).
+- **Deterministic**: single-threaded, own random numbers; same input, settings
+  and seed = same sites (golden hash in `tests/vectors/resources.json`, shared
+  by the C++ and Python tests). A 1024x512 map takes under 0.1 s.
+
+`tools/resources_preview.py <folder> [--learned]` draws a few maps with their
+grounds and sites.
 
 ### Errors, threads and lifetime
 
@@ -357,9 +451,9 @@ so a canyon full of plateaus takes a few seconds.
 | `src/blend.*` | blend engine (paint, resolve) |
 | `src/cliff.*` | cliff solver |
 | `src/regions.cpp` | passable regions |
-| `src/mapgen/` | map generator (layout, relief, shapes, spawns, pipeline, C API) |
+| `src/mapgen/` | map generator (layout, relief, shapes, spawns, pipeline, C API); `resources.cpp` resource placement |
 | `src/rng.hpp` | the only random number generator (xoshiro256**) |
-| `tests/blend_tests.cpp`, `tests/vectors/` | C++ tests and golden vectors |
+| `tests/blend_tests.cpp`, `tests/resources_tests.cpp`, `tests/vectors/` | C++ tests and golden vectors |
 | `bindings/python/`, `bindings/dotnet/` | bindings and their tests |
 | `tools/` | profile export, native DLL build, compile check |
 
@@ -368,9 +462,11 @@ so a canyon full of plateaus takes a few seconds.
 ```
 cmake -S . -B build -A x64 && cmake --build build --config Release
 build\bin\Release\op2maplib_tests.exe profiles\op2.json
+build\bin\Release\op2maplib_resources_tests.exe profiles\op2.json
 python -I bindings/python/tests/test_blend.py
 python -I bindings/python/tests/test_cliffs.py
 python -I bindings/python/tests/test_mapgen.py
+python -I bindings/python/tests/test_resources.py
 python -I bindings/python/tests/test_regions.py "path/to/Outpost 2/OPU/base/maps"
 ```
 

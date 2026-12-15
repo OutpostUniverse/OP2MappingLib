@@ -21,6 +21,7 @@ Checks:
 """
 from __future__ import annotations
 
+import math
 import json
 import sys
 import time
@@ -122,6 +123,16 @@ def main() -> int:
             check(len(m.volcanoes) == 1 and m.lava_zones and m.stats["rivers"] > 0,
                   "newterra: a volcano with a lava zone and riverbeds")
 
+    # Spawn layouts: 8 starts on 256x256 keep away from the edge (auto margin 256 // 12 = 21).
+    for lay in (0, 1):
+        m = MapGenerator("plains", width=256, height=256, seed=2, spawns=8, cliffs=0.2, spawn_layout=lay).generate(profile)
+        edge = min(min(x, y, 255 - x, 255 - y) for x, y in m.spawns)
+        apart = min(math.dist(a, b) for i, a in enumerate(m.spawns) for b in m.spawns[i + 1:])
+        print(f"spawn layout {lay}: edge {edge}, apart {apart:.1f}")
+        check(len(m.spawns) == 8 and edge >= 21 and m.stats["connected"] == 1.0, f"spawn layout {lay}: 8 starts off the edge")
+    m = MapGenerator("plains", width=256, height=256, seed=2, spawns=8, spawn_margin=40).generate(profile)
+    check(min(min(x, y, 255 - x, 255 - y) for x, y in m.spawns) >= 40, "spawn_margin 40 is kept")
+
     # 3. Features, symmetry, errors.
     g = MapGenerator("plains", seed=7)
     g.add_feature(FeatureKind.VALLEY, "w", "o", 0.6, lava=True)
@@ -192,6 +203,34 @@ def main() -> int:
     check(len(fm.volcanoes) >= 1, f"learned: volcanoes placed ({len(fm.volcanoes)})")
     sk = gen.generate_learned(profile, model, LearnedQuality.SKETCH)
     check(sk.width == 0 and sk.sketch_walls == m.sketch_walls, "sketch only, same sketch")
+    # Painting from a kept sketch gives the same maps (om_mapgen_paint_learned), bit for bit.
+    with gen.sketch_learned(profile, model) as ks:
+        check(ks.quality == LearnedQuality.SKETCH and ks.sketch.sketch_walls == m.sketch_walls, "kept sketch = sketch")
+        check(fnv1a64(ks.paint(profile, model, threads=3).tiles) == vec["fnv1a64"], "painted from the sketch = golden map")
+        check(fnv1a64(ks.paint(profile, model, settings=gen).tiles) == vec["fnv1a64"], "painted again, same settings")
+        try:
+            ks.paint(profile, model, settings=MapGenerator(vec["template"], seed=vec["seed"] + 1, **vec["settings"]))
+            check(False, "other settings than the sketch's are refused")
+        except Op2MapLibError:
+            pass
+        # oml#22: "device" applies per call, also painting from a sketch drawn
+        # with another one (GPU first, then CPU in the same process); the
+        # result tells where the networks ran. Same map either way.
+        gpu = MapGenerator(vec["template"], seed=vec["seed"], device=2, **vec["settings"])
+        cpu = MapGenerator(vec["template"], seed=vec["seed"], device=1, **vec["settings"])
+        mg = ks.paint(profile, model, settings=gpu)
+        check(mg.device_used in (1, 2) and mg.gpu_runs + mg.cpu_runs > 0,
+              f"device_used reported ({mg.device_used}, gpu {mg.gpu_runs}, cpu {mg.cpu_runs})")
+        mc = ks.paint(profile, model, settings=cpu)
+        check(mc.device_used == 1 and mc.gpu_runs == 0 and mc.cpu_runs > 0,
+              f"device CPU from the sketch: no GPU runs ({mc.device_used}, gpu {mc.gpu_runs}, cpu {mc.cpu_runs})")
+        dc = cpu.generate_learned(profile, model, vec["quality"])
+        check(dc.device_used == 1 and dc.gpu_runs == 0, "device CPU directly: no GPU runs")
+        check(fnv1a64(mg.tiles) == fnv1a64(mc.tiles) == fnv1a64(dc.tiles) == vec["fnv1a64"], "same map on GPU and CPU")
+    good = json.loads((REPO / "tests" / "vectors" / "mapgen_learned_good.json").read_text(encoding="utf-8"))
+    with gen.sketch_learned(profile, model, LearnedQuality.GOOD) as ks:
+        check(ks.quality == LearnedQuality.SKETCH_GOOD, "sketch for quality good")
+        check(fnv1a64(ks.paint(profile, model).tiles) == good["fnv1a64"], "good painted from its sketch = golden map")
     try:
         gen.generate_learned(profile, model, progress=lambda f: False)
         check(False, "cancel stops the generator")

@@ -10,6 +10,7 @@
 #include "op2maplib/op2maplib.h"
 #include "cliff.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -75,9 +76,44 @@ struct GeneratorData {
     /// any are not checked (Python: nachbarn() returning None).
     bool known(bool horizontal, uint32_t a) const;
 
+    /// A set of 64-bit keys, open addressing: lookups stay fast with every
+    /// standard library (std::unordered_map with MSVC's byte-wise hash made
+    /// the finishing of large maps several times slower under Windows).
+    struct KeySet {
+        std::vector<uint64_t> slots;   ///< key + 1, 0 = empty
+        size_t used = 0;
+        bool empty() const { return used == 0; }
+        size_t size() const { return used; }
+        static uint64_t mix(uint64_t k) {
+            k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+            return k;
+        }
+        void insert(uint64_t key) {
+            if ((used + 1) * 2 > slots.size()) {
+                std::vector<uint64_t> old;
+                old.swap(slots);
+                slots.assign(std::max<size_t>(16, old.size() * 2), 0);
+                used = 0;
+                for (uint64_t v : old) if (v) insert(v - 1);
+            }
+            const size_t mask = slots.size() - 1;
+            for (size_t i = size_t(mix(key)) & mask;; i = (i + 1) & mask) {
+                if (slots[i] == key + 1) return;
+                if (!slots[i]) { slots[i] = key + 1; ++used; return; }
+            }
+        }
+        bool contains(uint64_t key) const {
+            if (!used) return false;
+            const size_t mask = slots.size() - 1;
+            for (size_t i = size_t(mix(key)) & mask;; i = (i + 1) & mask) {
+                if (slots[i] == key + 1) return true;
+                if (!slots[i]) return false;
+            }
+        }
+    };
     // pair key: a << 32 | b; known: a
-    std::unordered_map<uint64_t, uint8_t> right, down;
-    std::unordered_map<uint32_t, uint8_t> rightKnown, downKnown;
+    KeySet right, down;
+    KeySet rightKnown, downKnown;
 };
 
 /// A terrain type such as mud or rock.
@@ -162,7 +198,13 @@ public:
     /// Draws a cliff along a polyline (cell coordinates). Returns the number of
     /// changes (see changes()), or -1 for invalid input.
     int drawCliff(const int32_t* xy, int count, int highSide, double wallHeight, uint64_t seed);
-    /// Solver stage of the last drawCliff: 0..7, -1 = greedy fallback, -2 = nothing drawn.
+    /// Closes the cut ends of walls after the caller painted ground across
+    /// them. removed: width*height flags, nonzero = the cell was cliff and is
+    /// ground now. Returns the number of changes (see changes()), 0 if there
+    /// was nothing to close, or -1 for invalid input.
+    int closeCliffCut(const uint8_t* removed, uint64_t seed);
+    /// Solver stage of the last drawCliff or closeCliffCut: 0..7, -1 = greedy
+    /// fallback, -2 = nothing drawn.
     int lastCliffStage() const { return lastCliffStage_; }
 
 private:
@@ -185,6 +227,7 @@ private:
     std::vector<int> tileOfMapping_;    ///< map mapping index -> profile tile (-1 unknown)
     std::vector<int> mappingOfTile_;    ///< profile tile -> map mapping index (-1 not in this map)
     std::vector<int> mappingOfCliff_;   ///< cliff tile -> map mapping index (-1 not in this map)
+    std::vector<int> cliffOfMapping_;   ///< map mapping index -> cliff tile (-1 not a cliff tile)
     int lastCliffStage_ = -2;
     std::vector<int32_t> mapping_;      ///< per cell
     std::vector<int8_t> ground_;        ///< per cell, -1 = fixed

@@ -111,6 +111,23 @@ internal static class Program
                 string hash = Fnv1a64(all.Select(p => map.TileAt(p.X, p.Y)));
                 Console.WriteLine("cliff vector hash: " + hash);
                 Check(hash == "5e0acf226271c020", "cliff vector hash matches C++ and Python");
+
+                // Closing a cut: paint mud across the vertical leg (rows 11-13), then close.
+                var removed = new bool[w * h];
+                var cut = new List<Point>();
+                for (int y = 11; y <= 13; y++)
+                    for (int x = 0; x < w; x++)
+                        if (map.GroundAt(x, y) == -1)
+                        {
+                            removed[y * w + x] = true;
+                            cut.Add(new Point(x, y));
+                        }
+                map.Paint(mud, cut);
+                map.Resolve(1234);
+                BlendChange[] closed = map.CloseCliffCut(removed, 1234);
+                Check(closed.Length > 0 && map.LastCliffStage >= 0, "cliff cut closed");
+                Check(closed.All(c => c.Y >= 7 && c.Y <= 17), "cut closing stays near the cut");
+                Check(map.CloseCliffCut(new bool[w * h]).Length == 0, "nothing cut, nothing to close");
             }
 
             // Regions: a wall ring around a 3x3 pocket.
@@ -193,12 +210,29 @@ internal static class Program
                 GeneratedMap map = gen.GenerateLearned(profile, model, LearnedQuality.Fast, 1, f => { last = f; return true; });
                 string hash = Fnv1a64(map.Tiles.Select(t => (int)t));
                 Console.WriteLine("learned golden hash: " + hash);
-                Check(hash == "05a14ace030553ef", "learned golden hash matches C++ and Python");
+                Check(hash == "f93ee75a0eb2059e", "learned golden hash matches C++ and Python");
                 Check(Fnv1a64(gen.GenerateLearned(profile, model, LearnedQuality.Fast, 3).Tiles.Select(t => (int)t)) == hash,
                       "learned: same map with 3 threads");
                 Check(last == 1.0 && map.SketchWidth == 32 && map.SketchWalls.Length == 32 * 32, "learned: progress and sketch");
                 GeneratedMap sketch = gen.GenerateLearned(profile, model, LearnedQuality.Sketch);
                 Check(sketch.Width == 0 && sketch.SketchWalls.SequenceEqual(map.SketchWalls), "learned: sketch only");
+                // Painting from a kept sketch gives the same map (om_mapgen_paint_learned), bit for bit.
+                using (LearnedSketch kept = gen.SketchLearned(profile, model))
+                {
+                    Check(kept.Quality == LearnedQuality.Sketch && kept.Sketch.SketchWalls.SequenceEqual(map.SketchWalls),
+                          "learned: kept sketch");
+                    Check(Fnv1a64(kept.Paint(profile, model, null, 3).Tiles.Select(t => (int)t)) == hash,
+                          "learned: painted from the sketch = generated map");
+                    Check(Fnv1a64(kept.Paint(profile, model, settings: gen).Tiles.Select(t => (int)t)) == hash,
+                          "learned: painted again with the same settings");
+                }
+                using (LearnedSketch kept = gen.SketchLearned(profile, model, LearnedQuality.Good))
+                {
+                    Check(kept.Quality == LearnedQuality.SketchGood, "learned: sketch for good");
+                    Check(Fnv1a64(kept.Paint(profile, model).Tiles.Select(t => (int)t)) ==
+                          Fnv1a64(gen.GenerateLearned(profile, model, LearnedQuality.Good).Tiles.Select(t => (int)t)),
+                          "learned: good painted from its sketch = generated map");
+                }
                 try
                 {
                     gen.GenerateLearned(profile, model, LearnedQuality.Fast, 0, f => false);

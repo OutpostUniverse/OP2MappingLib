@@ -200,7 +200,7 @@ OM_API int OM_CALL om_blend_resolve(om_blend_map* map, const om_rect* region, ui
 /** Whole map: re-picks every blendable cell (a "clean up transitions" pass). */
 OM_API int OM_CALL om_blend_resolve_all(om_blend_map* map, uint64_t seed);
 
-/** Copies up to max changes from the last resolve or cliff draw. Returns the number copied. */
+/** Copies up to max changes from the last resolve, cliff draw or cut close. Returns the number copied. */
 OM_API int OM_CALL om_blend_get_changes(const om_blend_map* map, om_change* out, int32_t max);
 
 /* ------------------------------------------------------------------------ */
@@ -243,6 +243,24 @@ OM_API int OM_CALL om_profile_cliff_ground(const om_profile* profile, int ground
  */
 OM_API int OM_CALL om_cliff_draw(om_blend_map* map, const int32_t* xy, int32_t point_count,
                                  int high_side, double wall_height, uint64_t seed);
+
+/**
+ * Closes cut wall ends. Painting ground across a cliff (e.g. for a ramp)
+ * leaves the wall cut off with rock pointing into the open; this lets both
+ * new ends finish cleanly. Call it after applying the painted ground.
+ *   removed : width*height bytes, row by row, nonzero = the cell was a cliff
+ *             before the stroke and is ground now (cells that still hold a
+ *             cliff tile are ignored).
+ * Only the cliff cells within two cells of the cut are solved again; the rest
+ * of the wall stays as it is. Where the cut cannot be closed as it is (e.g. a
+ * diagonal wall cut straight across), the wall end recedes by up to two cells.
+ * Cliff cells that keep no rock become ground of their surroundings and are
+ * blended. Returns the number of changes
+ * (om_blend_get_changes; cliff tiles first, then blended ground), 0 if there
+ * was nothing to close or no solution (the wall stays as it is), or -1 for
+ * invalid input. om_cliff_last_stage reports the solver stage.
+ */
+OM_API int OM_CALL om_cliff_close_cut(om_blend_map* map, const uint8_t* removed, uint64_t seed);
 
 /**
  * How the last om_cliff_draw was solved: 0..7 = solver stage (0 is the
@@ -383,10 +401,22 @@ OM_API void OM_CALL om_mapgen_settings_free(om_mapgen_settings* settings);
 
 /**
  * Sets a numeric setting. Returns 0, or -1 for an unknown key. Keys (default):
- *   width, height (128)     map size in cells, 16..1024 (OP2: powers of two)
+ *   width, height (128)     map size in cells, 16..1024 (OP2: powers of two, loads at most
+ *                           1024 x 512)
  *   roughness (template)    0 = soft large areas .. 1 = rugged
  *   symmetry (0)            om_mapgen_symmetry
  *   spawns (0)              spawn points; spawn_clearance (6) free radius each
+ *   spawn_layout (0)        0 spread: far apart and away from the edge (an edge counts
+ *                           double, so a start keeps at least half the player spacing
+ *                           from it), best of several tries by spacing and equal
+ *                           surroundings; 1 ring around the middle; 2 classic picking
+ *                           (before 0.4: starts tend to hug the edges)
+ *   spawn_margin (-1)       least distance of a start to the map edge, -1 = 1/12 of the
+ *                           shorter side (never below spawn_clearance + 2)
+ *   spawn_fairness (0.5)    spread: weight of equal surroundings (reachable ground near
+ *                           each start) against pure spacing, 0..1. With symmetry the
+ *                           mirror images count for the spacing; quad with 8 spawns
+ *                           gives two mirrored starts per quarter
  *   cliffs (0)              plateau share; ramps (2) gaps per plateau ring
  *   volcanoes (template)    with lava_zone_tiles (300) lava-possible cells each
  *   smooth (2)              smoothing passes against specks
@@ -440,6 +470,16 @@ OM_API void OM_CALL om_mapgen_settings_free(om_mapgen_settings* settings);
  *   gradient_terrain_start (0.5), gradient_terrain_end (0.5)
  *                           terrain at that end: 0 flat .. 0.5 as usual .. 1
  *                           rugged (mountains, uplands and basins move there)
+ *   device (0)              where the networks run: 0 automatic, 1 CPU, 2 GPU.
+ *                           The map is the same either way. The GPU path
+ *                           (Vulkan) exists only in builds with OP2MAPLIB_GPU
+ *                           and only for the int8 networks (fast, sketch); 0
+ *                           and 2 use it there when a GPU passed its checks
+ *                           (om_mapgen_gpu_name), else the CPU. It applies
+ *                           per call, also when painting from a sketch
+ *                           (om_mapgen_paint_learned takes it from the
+ *                           settings given there); om_mapgen_device_used
+ *                           tells where a call ran
  * Mountains and plateaus are planned on a world 32 cells larger on every side
  * and cut out, so their walls run off the map edge as in the original maps.
  * The seed has its own setter (64 bits do not fit a double exactly).
@@ -508,7 +548,9 @@ OM_API int OM_CALL om_mapgen_lava_zone_cells(const om_mapgen_result* result, int
  * "plateaus_unreachable", "build" (share of the map that is building ground:
  * covered by a free, reachable 7x7 square), "build_mountain", "build_plateau",
  * "build_valley", "build_gorge" (building ground share per zone, -1 if the map
- * has no such zone), "gorges", "gorges_passable". 0 for an unknown key.
+ * has no such zone), "gorges", "gorges_passable". The learned generator adds
+ * "unknown_pairs" (cells in a tile pair no training map has, after painting).
+ * 0 for an unknown key.
  */
 OM_API double OM_CALL om_mapgen_stat(const om_mapgen_result* result, const char* key);
 /** Share of the map covered by a profile ground (by the ground of its tiles). */
@@ -543,9 +585,10 @@ typedef struct om_mapgen_model om_mapgen_model;
 
 /** Quality levels of om_mapgen_generate_learned. */
 typedef enum om_learned_quality {
-    OM_LEARNED_SKETCH = 0,   /* only the sketch (about a second): om_mapgen_get_sketch */
-    OM_LEARNED_FAST   = 1,   /* 6 painting rounds */
-    OM_LEARNED_GOOD   = 2    /* 24 painting rounds, fewer odd spots, about 1.5x slower */
+    OM_LEARNED_SKETCH = 0,   /* only the sketch (about a second): om_mapgen_get_sketch; int8 networks */
+    OM_LEARNED_FAST   = 1,   /* 6 painting rounds, int8 networks (faster, other maps than float) */
+    OM_LEARNED_GOOD   = 2,   /* 24 painting rounds, float networks, fewer odd spots, slower */
+    OM_LEARNED_SKETCH_GOOD = 3 /* only the sketch, with the float networks: the one quality good paints from */
 } om_learned_quality;
 
 /**
@@ -557,11 +600,20 @@ typedef int (OM_CALL *om_progress_fn)(double fraction, void* user);
 /** Loads a network file from memory (copied). Returns NULL with a message in err on bad data. */
 OM_API om_mapgen_model* OM_CALL om_mapgen_model_load(const void* data, size_t len, char* err, size_t err_size);
 OM_API void OM_CALL om_mapgen_model_free(om_mapgen_model* model);
+/**
+ * The GPU the learned generator uses (setting "device"): writes its name to
+ * buf (at most size bytes with the terminating 0) and returns 1; returns 0
+ * with "" when there is none (a build without OP2MAPLIB_GPU, no Vulkan, no
+ * suitable device, or the GPU gave other results than the CPU on its first
+ * network run and was switched off). The first call opens the device.
+ */
+OM_API int OM_CALL om_mapgen_gpu_name(char* buf, size_t size);
 
 /**
  * Generates a map with the learned generator. threads: 0 = automatic (half the
  * cores, at most 8); the map does not depend on it. progress may be NULL. A
- * sketch-only result (OM_LEARNED_SKETCH) has no tiles (width and height 0).
+ * sketch-only result (OM_LEARNED_SKETCH, OM_LEARNED_SKETCH_GOOD) has no tiles
+ * (width and height 0); om_mapgen_paint_learned paints the map from it.
  * The result works with all om_mapgen_* result functions, including the zone
  * statistics. Returns NULL with a message in err on failure or cancel.
  * Same profile, model, settings and seed give the same map.
@@ -570,6 +622,41 @@ OM_API om_mapgen_result* OM_CALL om_mapgen_generate_learned(const om_profile* pr
                                                             const om_mapgen_settings* settings, int quality, int threads,
                                                             om_progress_fn progress, void* user, char* err,
                                                             size_t err_size);
+/**
+ * Paints the map from a sketch-only result of om_mapgen_generate_learned
+ * (OM_LEARNED_SKETCH or OM_LEARNED_SKETCH_GOOD), without drawing the sketch
+ * again: shows the sketch first, then paints the same map that
+ * om_mapgen_generate_learned with the sketch's settings and this quality gives
+ * (bit for bit). quality: OM_LEARNED_FAST (paints from an OM_LEARNED_SKETCH
+ * sketch) or OM_LEARNED_GOOD (from an OM_LEARNED_SKETCH_GOOD sketch); a sketch
+ * drawn with the other networks is drawn again first (see
+ * om_mapgen_sketch_quality). settings may be NULL (the sketch's own are used);
+ * if given, they must equal those the sketch was drawn with, else the call
+ * fails ("device" excepted: it is taken from them, not from the sketch). The sketch result stays valid and can be painted again. threads,
+ * progress, user, err: as om_mapgen_generate_learned. Returns NULL with a
+ * message in err on failure or cancel.
+ */
+OM_API om_mapgen_result* OM_CALL om_mapgen_paint_learned(const om_profile* profile, const om_mapgen_model* model,
+                                                         const om_mapgen_settings* settings,
+                                                         const om_mapgen_result* sketch, int quality, int threads,
+                                                         om_progress_fn progress, void* user, char* err,
+                                                         size_t err_size);
+/**
+ * Where the networks of the learned generator call that made `result` ran
+ * (oml#22): 2 = GPU (at least one network run on the GPU), 1 = CPU only,
+ * 0 = no network run (other generators, NULL). gpu_runs and cpu_runs (may be
+ * NULL) get the number of network runs on each. Painting from a sketch counts
+ * the painting only (and the sketch when it is drawn again). The setting
+ * "device" says where they may run; this says where they did (no GPU, a GPU
+ * switched off after its self test, OM_MAPGEN_GPU).
+ */
+OM_API int OM_CALL om_mapgen_device_used(const om_mapgen_result* result, int64_t* gpu_runs, int64_t* cpu_runs);
+/**
+ * Which sketch a sketch-only result holds: OM_LEARNED_SKETCH (int8 networks, for
+ * quality fast) or OM_LEARNED_SKETCH_GOOD (float networks, for quality good);
+ * -1 if the result holds no sketch to paint from (painted maps, other generators).
+ */
+OM_API int OM_CALL om_mapgen_sketch_quality(const om_mapgen_result* result);
 /** Size of the result's sketch (half the map size; 0 x 0 for other results). Returns width * height. */
 OM_API int OM_CALL om_mapgen_sketch_size(const om_mapgen_result* result, int32_t* width, int32_t* height);
 /**
@@ -579,6 +666,161 @@ OM_API int OM_CALL om_mapgen_sketch_size(const om_mapgen_result* result, int32_t
  * number copied.
  */
 OM_API int OM_CALL om_mapgen_get_sketch(const om_mapgen_result* result, uint8_t* walls, uint8_t* grounds, int32_t max);
+
+/* ------------------------------------------------------------------------ */
+/* Resources: ore beacons, magma vents and fumaroles                         */
+/*                                                                           */
+/* Spreads mining beacons (common and rare ore), magma vents and fumaroles   */
+/* over a map (oml#25). Every site is reachable by vehicles from every start */
+/* (same 4-connected region of passable cells; world maps wrap in x) and has */
+/* room for its building with a one-cell border: Common/Rare Ore Mine, Magma */
+/* Well and Geothermal Plant are all 2x1, so a site needs a 4x3 window of    */
+/* buildable ground (fast, medium or slow passable or bulldozed; no cliff,   */
+/* wall, lava, tube or rubble) with the site under one of the building's two */
+/* cells, outside the spawns' free circles and off blocked cells (lava-      */
+/* possible zones). Sites never share building windows. Ground (user rule): */
+/* a magma vent and both cells of its Magma Well lie on rock or lava rock    */
+/* only, a fumarole and its Geothermal Plant never on sand (cells of unknown */
+/* ground take neither); ore has no ground rule. Works on any map (cell      */
+/* types, grounds and spawns) and on generator results (classic, learned).   */
+/* Single-threaded; same input, settings and seed give the same sites on     */
+/* every platform.                                                           */
+
+/** Resource kinds. */
+typedef enum om_resource_kind {
+    OM_RESOURCE_COMMON_ORE = 0,   /* mining beacon, common ore (mapMiningBeacon, ore type 0) */
+    OM_RESOURCE_RARE_ORE   = 1,   /* mining beacon, rare ore (ore type 1) */
+    OM_RESOURCE_MAGMA_VENT = 2,   /* mapMagmaVent, for a Magma Well */
+    OM_RESOURCE_FUMAROLE   = 3    /* mapFumarole, for a Geothermal Plant */
+} om_resource_kind;
+
+/** One placed site. */
+typedef struct om_resource {
+    int32_t kind;      /* om_resource_kind */
+    int32_t x, y;      /* the site's cell (beacon, vent or fumarole) */
+    int32_t yield;     /* ore: Outpost 2 bar yield 0 = 3 bars, 1 = 2 bars, 2 = 1 bar, -1 = left to the
+                          game or mission (random, or by difficulty); vents and fumaroles: -1 */
+    int32_t variant;   /* ore: beacon variant 0..2, -1 = left to the game; others -1 */
+    int32_t sides;     /* where the 2x1 building fits: bit 0 = on cells (x-1, x), the site under its
+                          right cell; bit 1 = on (x, x+1). At least one bit is set, and the 4x3
+                          windows of all set bits are buildable and free of other sites */
+    int32_t spawn;     /* index of the spawn this site was placed for (setting "fair"), else -1 */
+} om_resource;
+
+/** Ground bits per cell for the resource rules (om_resource_tile_grounds). 0 = unknown. */
+typedef enum om_resource_ground {
+    OM_RESOURCE_GROUND_MUD        = 1,    /* profile ground "mud" */
+    OM_RESOURCE_GROUND_ROCK       = 2,    /* "roc" (the profile also files the plain lava rock tiles here) */
+    OM_RESOURCE_GROUND_SAND       = 4,    /* "san" */
+    OM_RESOURCE_GROUND_LAVA_ROCK  = 8,    /* "lav" (lava rock, its transitions to rock) */
+    OM_RESOURCE_GROUND_VEGETATION = 16,   /* "veg" */
+    OM_RESOURCE_GROUND_SNOW       = 32    /* "sno" */
+} om_resource_ground;
+
+/**
+ * Ground bits (om_resource_ground) of every entry of a tile mapping table, so
+ * a map's cells get theirs by mapping index: fill and decoration tiles their
+ * ground, transition tiles both grounds (a rock/sand tile counts as sand),
+ * cliff tiles their family, other tiles of a known tileset every ground that
+ * tileset holds, tiles of tilesets the profile does not know 0. Returns the
+ * number written (mapping_count), 0 for bad input.
+ */
+OM_API int OM_CALL om_resource_tile_grounds(const om_profile* profile, const om_mapping* mappings,
+                                            int32_t mapping_count, uint8_t* out);
+
+typedef struct om_resource_settings om_resource_settings;
+typedef struct om_resources om_resources;
+
+/** Settings with the defaults below. Free with om_resource_settings_free. */
+OM_API om_resource_settings* OM_CALL om_resource_settings_create(void);
+OM_API void OM_CALL om_resource_settings_free(om_resource_settings* settings);
+/**
+ * Sets a numeric setting. Returns 0, or -1 for an unknown key. Keys (default):
+ *   ore_count (10), vents_count (2), fumaroles_count (2)
+ *                           sites per 128x128 cells (scaled with the map area,
+ *                           rounded); ore_count counts common and rare beacons
+ *                           together, fair sites included
+ *   ore_cluster (0.3), vents_cluster (0.2), fumaroles_cluster (0.2)
+ *                           0 = spread evenly over the map .. 1 = in fields: the
+ *                           share of sites put near another site of the same kind
+ *                           (fields of up to 2 + 6 x cluster sites; they start
+ *                           away from the fair sites)
+ *   ore_spacing (5), vents_spacing (10), fumaroles_spacing (10)
+ *                           least distance in cells between two sites of that kind
+ *                           (beacons of both ores count as one kind)
+ *   rare_share (0.3)        share of rare ore among the beacons (originals: about 0.3)
+ *   ore_richness (0.5)      0 = mostly 1 bar .. 0.5 = 2 bars on average .. 1 = mostly
+ *                           3 bars (P(3 bars) = r^2, P(1 bar) = (1-r)^2)
+ *   ore_yield_by_mission (0) 1 = yield and variant -1: the mission decides at run
+ *                           time (for example by difficulty); ore_richness unused
+ *   fair (1)                1 = every spawn first gets its own sites near it, closer
+ *                           (by driving distance) to it than to any other spawn,
+ *                           round by round so no spawn takes another's room
+ *   fair_common (2), fair_rare (1), fair_vents (0), fair_fumaroles (0)
+ *                           sites per spawn with fair = 1
+ *   fair_reach (-1)         farthest driving distance of a fair site from its
+ *                           spawn, -1 = 2.5 x spawn_clearance + 10
+ *   fair_min (-1)           nearest driving distance of a fair site to its spawn,
+ *                           -1 = spawn_clearance + 4 (room for the start base)
+ *   spawn_clearance (6)     no building window within this distance of a spawn
+ *                           (the start's own building ground; the generator's
+ *                           setting of the same name)
+ *   edge_margin (2)         least distance of a building window to the map edge
+ *                           (in x not on maps that wrap)
+ *   wrap_x (-1)             1 = the left and right edges join (world maps), 0 = not,
+ *                           -1 = when the width is 512 or more
+ * The seed has its own setter (default 1).
+ */
+OM_API int OM_CALL om_resource_set(om_resource_settings* settings, const char* key, double value);
+/** Current value of a numeric setting, or 0 for an unknown key. */
+OM_API double OM_CALL om_resource_get(const om_resource_settings* settings, const char* key);
+OM_API void OM_CALL om_resource_set_seed(om_resource_settings* settings, uint64_t seed);
+
+/**
+ * Places resources on any map.
+ *   cell_types  : width*height Outpost 2 cell types, row by row
+ *   blocked     : width*height bytes, nonzero = no building window here
+ *                 (lava-possible cells, blight, reserved ground, ...), or NULL
+ *   grounds     : width*height ground bits (om_resource_ground; from
+ *                 om_resource_tile_grounds by each cell's mapping index), or
+ *                 NULL = no ground rule (cell types only)
+ *   spawns_xy   : spawn_count (x, y) pairs, or NULL with spawn_count 0 (then
+ *                 all sites go into the largest passable region)
+ *   settings    : NULL = defaults
+ * The sites lie in the region of the first spawn; if the spawns do not reach
+ * each other (stat "spawns_connected" 0) no site can reach all of them.
+ * Returns NULL with a message in err for bad input. Free with
+ * om_resources_free.
+ */
+OM_API om_resources* OM_CALL om_resources_place(int32_t width, int32_t height, const uint8_t* cell_types,
+                                                const uint8_t* blocked, const uint8_t* grounds,
+                                                const int32_t* spawns_xy,
+                                                int32_t spawn_count, const om_resource_settings* settings,
+                                                char* err, size_t err_size);
+/**
+ * Places resources on a generated map (classic or learned): its cell types
+ * and spawns; its lava-possible zones and volcanoes are blocked; the grounds
+ * come from its tiles through `profile` (the one it was generated with; NULL
+ * = no ground rule). Pass the map's seed with om_resource_set_seed, so the
+ * sites follow the map seed.
+ */
+OM_API om_resources* OM_CALL om_mapgen_place_resources(const om_profile* profile, const om_mapgen_result* map,
+                                                       const om_resource_settings* settings, char* err,
+                                                       size_t err_size);
+OM_API void OM_CALL om_resources_free(om_resources* resources);
+/** Number of placed sites. */
+OM_API int OM_CALL om_resources_count(const om_resources* resources);
+/** Copies site `index` into out. Returns 1, or 0 if the index is out of range. */
+OM_API int OM_CALL om_resources_get(const om_resources* resources, int index, om_resource* out);
+/**
+ * Statistics: "wanted_<kind>" and "placed_<kind>" (kind = common, rare, vents,
+ * fumaroles), "missing" (wanted minus placed over all kinds; a crowded map
+ * has no room for more), "spawns_connected" (1 if all spawns reach each
+ * other), "fair_missing" (fair sites that found no room), "fair_spread"
+ * (largest minus smallest driving distance from a spawn to its nearest own
+ * beacon, -1 without fair sites). 0 for an unknown key.
+ */
+OM_API double OM_CALL om_resources_stat(const om_resources* resources, const char* key);
 
 #ifdef __cplusplus
 }

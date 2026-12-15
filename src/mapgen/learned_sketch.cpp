@@ -2,6 +2,7 @@
 // mapgen_netz.skizze and mapgen_netz_waende.py).
 // Ported from fefi-byte's op2-codegen-editor (MIT, see THIRD-PARTY-NOTICES.md).
 #include "learned.hpp"
+#include "timing.hpp"
 #include "learned_extra.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
@@ -101,8 +103,10 @@ int label8(const Mask& m, Grid<int32_t>& labels) {
 void softmax(const float* logits, int n, double temperature, double* out) {
     double mx = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < n; ++i) mx = std::max(mx, double(logits[i]) / temperature);
+    for (int i = 0; i < n; ++i) out[i] = double(logits[i]) / temperature - mx;
+    nn::detExpRow(out, n);
     double s = 0;
-    for (int i = 0; i < n; ++i) s += out[i] = nn::detExp(double(logits[i]) / temperature - mx);
+    for (int i = 0; i < n; ++i) s += out[i];
     for (int i = 0; i < n; ++i) out[i] /= s;
 }
 
@@ -304,21 +308,27 @@ std::pair<Grid<int32_t>, Grid<int32_t>> drawFromNet(const LearnedModel& m, const
         }
     };
     auto probabilities = [&]() {
-        m.sketch.run(h, w, wall.v.data(), ground.v.data(), zone.v.data(), lw, lb, pool);
-        m.sketch.run(h, w, wall.v.data(), ground.v.data(), none.v.data(), lw0, lb0, pool);
+        {
+            timing::Scope tm("net: sketch network");
+            m.sketch.run(h, w, wall.v.data(), ground.v.data(), zone.v.data(), lw, lb, pool);
+            m.sketch.run(h, w, wall.v.data(), ground.v.data(), none.v.data(), lw0, lb0, pool);
+        }
         double bias[5];
         mixBias(bias);
-        float a[9], b[5];
-        for (size_t i = 0; i < P; ++i) {
-            for (int k = 0; k < 9; ++k) {
-                const float v = lw.ch(k)[i];
-                a[k] = static_cast<float>(v + zoneForce * (double(v) - double(lw0.ch(k)[i])));
+        constexpr size_t kPart = 4096;   // cells are independent: parts in parallel
+        pool.run(static_cast<int>((P + kPart - 1) / kPart), [&](int part) {
+            float a[9], b[5];
+            for (size_t i = size_t(part) * kPart; i < std::min(P, size_t(part + 1) * kPart); ++i) {
+                for (int k = 0; k < 9; ++k) {
+                    const float v = lw.ch(k)[i];
+                    a[k] = static_cast<float>(v + zoneForce * (double(v) - double(lw0.ch(k)[i])));
+                }
+                for (int k = 0; k < 5; ++k)
+                    b[k] = static_cast<float>(double(lb.ch(k)[i]) + bias[k] + (bias0 ? (*bias0)[size_t(k)].v[i] : 0.0));
+                softmax(a, 9, temperature, &pw[i * 9]);
+                softmax(b, 5, 1.0, &pb[i * 5]);
             }
-            for (int k = 0; k < 5; ++k)
-                b[k] = static_cast<float>(double(lb.ch(k)[i]) + bias[k] + (bias0 ? (*bias0)[size_t(k)].v[i] : 0.0));
-            softmax(a, 9, temperature, &pw[i * 9]);
-            softmax(b, 5, 1.0, &pb[i * 5]);
-        }
+        });
     };
     auto pick = [&](const double* p, int n, double u) {
         double c = 0;
@@ -594,27 +604,142 @@ Grid<int32_t> tidyWalls(const Grid<int32_t>& wv, const Grid<int32_t>& zone, Rng&
 }
 
 /// nordkanten_ausduennen: parallel north edges close together; the shorter one gives way.
-Grid<int32_t> thinNorthEdges(const Grid<int32_t>& wv, int gap = 3) {
+/// The length of an edge is its run of north cells in the row (oml#23: the
+/// chain length let a zigzag of short pieces win over a long straight edge),
+/// lines of the large shape (`fixed`, values < 9) always stay. Cell by cell
+/// the thinning punched short holes into a line and left short remnants;
+/// along each chain, holes of up to `hole` cells between kept cells are filled
+/// again and kept runs under `rest` cells next to a removed part go as well.
+Grid<int32_t> thinNorthEdges(const Grid<int32_t>& wv, const Grid<int32_t>* fixed, bool stacked = true, int gap = 3, int hole = 2,
+                             int rest = 3) {
     Grid<int32_t> out = wv;
     const int h = wv.h, q = wv.w;
     std::vector<int> len(size_t(h) * q, 0);
     const ChainList cl = chainsOf(wv);
-    for (const auto& c : cl.chains)
-        for (int p : c) len[size_t(p)] = static_cast<int>(c.size());
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < q;) {
+            if (!isNorth(wv.at(x, y))) { ++x; continue; }
+            int e = x;
+            while (e < q && isNorth(wv.at(e, y))) ++e;
+            for (int k = x; k < e; ++k) {
+                const size_t p = size_t(y) * q + k;
+                len[p] = fixed && fixed->v[p] < 9 ? 1 << 20 : e - x;
+            }
+            x = e;
+        }
     std::vector<int> cells;
     for (size_t p = 0; p < wv.v.size(); ++p) if (isNorth(wv.v[p])) cells.push_back(static_cast<int>(p));
     std::stable_sort(cells.begin(), cells.end(), [&](int a, int b) { return len[size_t(a)] < len[size_t(b)]; });
     for (int p : cells) {
         const int y = p / q, x = p % q;
-        if (!out.at(x, y)) continue;
+        if (!out.at(x, y) || (fixed && fixed->v[size_t(p)] < 9)) continue;
         for (int dy = -gap; dy <= gap; ++dy) {
-            if (dy >= -1 && dy <= 1) continue;
+            // Directly above or below counts too (oml#23): a north edge is one
+            // cell thick, a second one right next to it is a parallel double.
+            if (dy == 0 || (!stacked && (dy == -1 || dy == 1))) continue;
             const int c = y + dy;
             if (c >= 0 && c < h && isNorth(out.at(x, c)) && len[size_t(c) * q + x] >= len[size_t(p)]) {
                 out.at(x, y) = 0;
                 break;
             }
         }
+    }
+    for (const auto& c : cl.chains) {
+        const size_t n = c.size();
+        std::vector<uint8_t> keep(n);
+        bool any = false;
+        for (size_t i = 0; i < n; ++i) {
+            keep[i] = out.v[size_t(c[i])] != 0;
+            any = any || !keep[i];
+        }
+        if (!any) continue;
+        for (size_t i = 0; i < n;) {
+            if (keep[i]) { ++i; continue; }
+            size_t j = i;
+            while (j < n && !keep[j]) ++j;
+            if (i > 0 && j < n && j - i <= size_t(hole)) std::fill(keep.begin() + long(i), keep.begin() + long(j), uint8_t(1));
+            i = j;
+        }
+        for (size_t i = 0; i < n;) {
+            if (!keep[i]) { ++i; continue; }
+            size_t j = i;
+            while (j < n && keep[j]) ++j;
+            bool line = false;
+            for (size_t k = i; k < j; ++k) line = line || (fixed && fixed->v[size_t(c[k])] < 9);
+            if ((i > 0 || j < n) && j - i < size_t(rest) && !line) std::fill(keep.begin() + long(i), keep.begin() + long(j), uint8_t(0));
+            i = j;
+        }
+        for (size_t i = 0; i < n; ++i) out.v[size_t(c[i])] = keep[i] ? wv.v[size_t(c[i])] : 0;
+    }
+    return out;
+}
+
+/// Straight north edges (oml#23): inside a run of north cells along a row
+/// (NW, N, NE) the fall direction becomes N; NW/NE stay only at the ends. The
+/// blurred rim of the large shape gives a level top edge as NW NW N N NE NE,
+/// and the network paints each slanted cell as a step with a short cliff blob.
+/// `none` is the value of an empty cell (0 for walls, 9 for the large shape).
+void straightenNorth(Grid<int32_t>& g, int none) {
+    const int h = g.h, q = g.w;
+    auto north = [&](int x, int y) { return x >= 0 && x < q && g.at(x, y) != none && isNorth(g.at(x, y)); };
+    for (int y = 0; y < h; ++y) {
+        std::vector<uint8_t> inner(size_t(q), 0);
+        for (int x = 1; x + 1 < q; ++x) inner[size_t(x)] = north(x, y) && north(x - 1, y) && north(x + 1, y);
+        for (int x = 0; x < q; ++x)
+            if (inner[size_t(x)]) g.at(x, y) = 7;
+    }
+}
+
+/// Short gaps in a north edge (oml#23): a north cell whose line stops and,
+/// after at most `gap` free cells in the same row, goes on with a north cell
+/// in that row or the next one up or down. The free cells (rows y-1..y+1
+/// without any wall) become north walls, so the line runs through; the
+/// originals hardly have such gaps, the network paints them as short pieces.
+Grid<int32_t> closeNorthGaps(const Grid<int32_t>& wv, int gap = 2) {
+    Grid<int32_t> out = wv;
+    const int h = wv.h, q = wv.w;
+    auto freeColumn = [&](int x, int y) {
+        for (int c = std::max(0, y - 1); c <= std::min(h - 1, y + 1); ++c)
+            if (out.at(x, c) > 0) return false;
+        return true;
+    };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x + 2 < q; ++x) {
+            if (!isNorth(out.at(x, y)) || !freeColumn(x + 1, y)) continue;
+            int end = -1;
+            for (int xx = x + 2; xx < std::min(q, x + 2 + gap); ++xx) {
+                if (freeColumn(xx, y)) continue;
+                for (int c = std::max(0, y - 1); c <= std::min(h - 1, y + 1); ++c)
+                    if (isNorth(out.at(xx, c))) end = xx;
+                break;
+            }
+            if (end < 0) continue;
+            for (int xx = x + 1; xx < end; ++xx) out.at(xx, y) = 7;
+        }
+    return out;
+}
+
+/// North bits (oml#23): groups of north cells (8-neighbour) of at most `most`
+/// cells, not part of a large-shape line, go. The network leaves them between
+/// the terrace walls and at the ends of west/east walls; painted they are the
+/// short thin cliff pieces the originals hardly have.
+Grid<int32_t> dropNorthBits(const Grid<int32_t>& wv, const Grid<int32_t>* fixed, int most = 2) {
+    Grid<int32_t> out = wv;
+    Mask north(wv.w, wv.h);
+    for (size_t i = 0; i < wv.v.size(); ++i) north.v[i] = isNorth(wv.v[i]);
+    Grid<int32_t> labels;
+    const int n = label8(north, labels);
+    std::vector<int> size(size_t(n) + 1, 0);
+    std::vector<uint8_t> line(size_t(n) + 1, 0);
+    for (size_t i = 0; i < labels.v.size(); ++i) {
+        const int l = labels.v[i];
+        if (!l) continue;
+        size[size_t(l)] += 1;
+        if (fixed && fixed->v[i] < 9) line[size_t(l)] = 1;
+    }
+    for (size_t i = 0; i < labels.v.size(); ++i) {
+        const int l = labels.v[i];
+        if (l && size[size_t(l)] <= most && !line[size_t(l)]) out.v[i] = 0;
     }
     return out;
 }
@@ -687,7 +812,8 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     Params p = p0;
     if (p.coherence > 0) p.mountainSpread = true;
     Rng rng = stream(p.seed, 60);
-    const MountainPlan world = planWorld(p, Mask());
+    std::optional<timing::Scope> part(std::in_place, "sketch: world plan, zones");
+    const MountainPlan world = planWorld(p, Mask(), &pool);
     const Grid<int8_t> z = worldZones(p, world);
     Grid<int32_t> raster = zoneRaster(z, p, rng);
     Grid<int32_t> ground0 = mountainGround(raster, rng);
@@ -749,6 +875,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     }
 
     // Large shape: its contours go into the network as fixed walls.
+    part.emplace("sketch: large shape");
     Rng shapeRng = stream(p.seed, 66);
     Grid<int32_t> lines = extra::largeShape(raster, std::clamp(p.coherence, 0.0, 1.0), shapeRng,
                                             std::clamp(p.mountainDensity, 0.0, 1.0), calmT, gradient ? &rough : nullptr);
@@ -769,6 +896,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
         }
         lines = extra::dropShortWalls(lines, 9, 9);
     }
+    straightenNorth(lines, 9);
     Mask lineMask(sw, sh);
     for (size_t i = 0; i < lineMask.v.size(); ++i) lineMask.v[i] = isLine(i);
     {
@@ -801,9 +929,10 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     const std::vector<Floats>* gBias = gradient ? &bias : nullptr;
 
     const double calmB = std::clamp(p.biomeCalm, 0.0, 1.0);
-    if (calmB > 0) {
+    if (calmB > 0 && tuneKnob("OM_Q_CALM", 10) > 0) {
         // Coarse to fine: a draft, the calm areas from it, then walls drawn to match.
-        auto [dw, dg] = drawFromNet(m, raster, ground0, want, rng, 10, pool, progress, fixedWalls, gBias);
+        part.emplace("sketch: calm biomes");
+        auto [dw, dg] = drawFromNet(m, raster, ground0, want, rng, tuneKnob("OM_Q_CALM", 10), pool, progress, fixedWalls, gBias);
         dw = tidyWalls(dw, raster, rng);
         Rng r63 = stream(p.seed, 63);
         std::vector<Floats> pref4;
@@ -818,10 +947,15 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
     bool have = false;
     double best = 0;
     Grid<int32_t> wall, ground;
-    for (int c = 0; c < (small ? 2 : 1); ++c) {
-        auto [wv, gv] = drawFromNet(m, raster, ground0, want, rng, 16, pool, progress, fixedWalls, gBias);
-        wv = thinNorthEdges(tidyWalls(wv, raster, rng));
+    for (int c = 0; c < (small ? tuneKnob("OM_Q_CAND", 2) : 1); ++c) {
+        part.emplace("sketch: network rounds");
+        auto [wv, gv] = drawFromNet(m, raster, ground0, want, rng, tuneKnob("OM_Q_SKETCH", 16), pool, progress, fixedWalls, gBias);
+        part.emplace("sketch: tidy walls");
+        wv = tidyWalls(wv, raster, rng);
+        straightenNorth(wv, 0);
+        wv = thinNorthEdges(wv, fixedWalls);
         if (p.coherence > 0) wv = extra::dropShortWalls(wv, static_cast<int>(12 + 16 * calmT), 0);
+        wv = dropNorthBits(closeNorthGaps(wv), fixedWalls);
         int walls = 0;
         for (int y = R; y < sh - R; ++y)
             for (int x = R; x < sw - R; ++x) walls += wv.at(x, y) > 0;
@@ -833,6 +967,7 @@ Sketch drawSketch(const LearnedModel& m, const Params& p0, nn::Pool& pool, const
             ground = std::move(gv);
         }
     }
+    part.emplace("sketch: grounds, volcanoes, lava");
     for (int32_t& g : ground.v) if (g > 4) g = 0;
     if (p.symmetry != Sym::None) {
         mirrorSketch(wall, p.symmetry, true);

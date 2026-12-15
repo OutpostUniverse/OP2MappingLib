@@ -10,6 +10,7 @@
 // tests/vectors/), so they also check that every binding gets identical output.
 #include "op2maplib/op2maplib.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -329,6 +330,42 @@ int main(int argc, char** argv) {
         CHECK(om_cliff_draw(c.map, outside, 2, OM_CLIFF_HIGH_NORTH, 3.0, 1) == -1);
         CHECK(om_cliff_draw(c.map, pts, 1, OM_CLIFF_HIGH_NORTH, 3.0, 1) == -1);
         CHECK(om_cliff_draw(c.map, pts, 3, 9, 3.0, 1) == -1);
+
+        // Closing a cut: paint mud across the L's vertical leg (rows 11-13),
+        // then let the wall ends finish cleanly.
+        TestMap e(p, 0);
+        fillWith(e, mud);
+        om_cliff_draw(e.map, pts, 3, OM_CLIFF_HIGH_LEFT, 3.0, 7);
+        const std::vector<int> wall = snapshot(e.map);
+        std::vector<int32_t> cutCells;
+        std::vector<uint8_t> removed(W * H, 0);
+        for (int y = 11; y <= 13; ++y)
+            for (int x = 0; x < W; ++x)
+                if (om_blend_ground_at(e.map, x, y) == -1) {
+                    cutCells.push_back(x);
+                    cutCells.push_back(y);
+                    removed[y * W + x] = 1;
+                }
+        CHECK(!cutCells.empty());
+        om_blend_paint(e.map, mud, cutCells.data(), static_cast<int32_t>(cutCells.size() / 2));
+        om_blend_resolve(e.map, nullptr, kSeed);
+        const int closed = om_cliff_close_cut(e.map, removed.data(), kSeed);
+        CHECK(closed > 0);
+        CHECK(om_cliff_last_stage(e.map) >= 0);
+        std::vector<om_change> cc(closed > 0 ? closed : 1);
+        om_blend_get_changes(e.map, cc.data(), closed);
+        for (int i = 0; i < closed; ++i) CHECK(cc[i].y >= 11 - 4 && cc[i].y <= 13 + 4);   // only near the cut
+        // Far from the cut the wall stands as it was.
+        const std::vector<int> after = snapshot(e.map);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+                if (y < 11 - 4 || y > 13 + 4) CHECK(after[y * W + x] == wall[y * W + x]);
+        std::printf("  cut closed: %d changes, stage %d\n", closed, om_cliff_last_stage(e.map));
+        // Nothing cut: nothing to do. Bad input: -1.
+        const std::vector<uint8_t> none(W * H, 0);
+        CHECK(om_cliff_close_cut(e.map, none.data(), kSeed) == 0);
+        CHECK(om_cliff_close_cut(e.map, nullptr, kSeed) == -1);
+        CHECK(om_cliff_close_cut(nullptr, none.data(), kSeed) == -1);
     }
 
     // --- Passable regions (enclosed areas) ----------------------------------------
@@ -516,6 +553,63 @@ int main(int argc, char** argv) {
         CHECK(om_mapgen_generate(nullptr, nullptr, err, sizeof err) == nullptr);
     }
 
+    // --- Spawn layouts --------------------------------------------------------
+    std::printf("spawn layouts\n");
+    {
+        // 8 starts on 256 x 256: spread and ring keep the edge margin (auto: 256 / 12 = 21),
+        // spread also keeps them apart; quad mirrors two starts per quarter.
+        auto starts = [&](int layout, int sym, std::vector<int32_t>& xy) {
+            om_mapgen_settings* s = om_mapgen_settings_create("plains");
+            om_mapgen_set(s, "width", 256);
+            om_mapgen_set(s, "height", 256);
+            om_mapgen_set(s, "cliffs", 0.2);
+            om_mapgen_set(s, "spawns", 8);
+            om_mapgen_set(s, "symmetry", sym);
+            CHECK(om_mapgen_set(s, "spawn_layout", layout) == 0);
+            om_mapgen_set_seed(s, 1);
+            om_mapgen_result* r = om_mapgen_generate(p, s, err, sizeof err);
+            CHECK(r != nullptr);
+            int n = 0;
+            if (r) {
+                n = om_mapgen_point_count(r, OM_MAPGEN_SPAWNS);
+                xy.assign(size_t(2 * n), 0);
+                om_mapgen_get_points(r, OM_MAPGEN_SPAWNS, xy.data(), n);
+                CHECK(om_mapgen_stat(r, "connected") == 1.0);
+            }
+            om_mapgen_result_free(r);
+            om_mapgen_settings_free(s);
+            return n;
+        };
+        auto edge = [](const std::vector<int32_t>& xy) {
+            int e = 1 << 30;
+            for (size_t i = 0; i + 1 < xy.size(); i += 2)
+                e = std::min(e, std::min(std::min(xy[i], xy[i + 1]), std::min(255 - xy[i], 255 - xy[i + 1])));
+            return e;
+        };
+        auto apart = [](const std::vector<int32_t>& xy) {
+            double d = 1e9;
+            for (size_t i = 0; i + 1 < xy.size(); i += 2)
+                for (size_t j = i + 2; j + 1 < xy.size(); j += 2)
+                    d = std::min(d, std::hypot(double(xy[i] - xy[j]), double(xy[i + 1] - xy[j + 1])));
+            return d;
+        };
+        std::vector<int32_t> a, b, c, q;
+        CHECK(starts(0, OM_SYMMETRY_NONE, a) == 8);
+        CHECK(starts(1, OM_SYMMETRY_NONE, b) == 8);
+        CHECK(starts(2, OM_SYMMETRY_NONE, c) == 8);
+        CHECK(starts(0, OM_SYMMETRY_QUAD, q) == 8);
+        CHECK(edge(a) >= 21 && edge(b) >= 21);
+        CHECK(apart(a) >= 50 && apart(q) >= 50);
+        // the mirror image of every quad start is a start, too
+        for (size_t i = 0; i + 1 < q.size(); i += 2) {
+            bool found = false;
+            for (size_t j = 0; j + 1 < q.size(); j += 2) found |= q[j] == 255 - q[i] && q[j + 1] == q[i + 1];
+            CHECK(found);
+        }
+        std::printf("  spread: edge %d, apart %.1f; ring: edge %d, apart %.1f; classic: edge %d, apart %.1f; quad: edge %d, apart %.1f\n",
+                    edge(a), apart(a), edge(b), apart(b), edge(c), apart(c), edge(q), apart(q));
+    }
+
     // --- Learned map generator ----------------------------------------------
     std::printf("learned generator\n");
     {
@@ -559,7 +653,48 @@ int main(int argc, char** argv) {
             om_mapgen_result_free(r);
         }
         CHECK(hashes[0] == hashes[1]);
-        CHECK(hashes[0] == "05a14ace030553ef");
+        CHECK(hashes[0] == "f93ee75a0eb2059e");
+        // "device" (oml#19): CPU and GPU (where the build has one) give the same map.
+        {
+            char gpu[256] = "x";
+            const int has = om_mapgen_gpu_name(gpu, sizeof gpu);
+            CHECK((has == 1) == (gpu[0] != 0));
+            CHECK(om_mapgen_get(s, "device") == 0);
+            for (int d = 1; d <= 2 && m; ++d) {
+                CHECK(om_mapgen_set(s, "device", d) == 0 && om_mapgen_get(s, "device") == d);
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_FAST, 3, nullptr, nullptr, err,
+                                                                 sizeof err);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                std::vector<uint16_t> t(64 * 64);
+                om_mapgen_get_tiles(r, t.data(), 64 * 64);
+                CHECK(hashGrid(std::vector<int>(t.begin(), t.end())) == 0xf93ee75a0eb2059eull);
+                om_mapgen_result_free(r);
+            }
+            om_mapgen_set(s, "device", 0);
+            std::printf("  device: GPU %s\n", has ? gpu : "none");
+        }
+        // Quality good keeps the float network (fast and sketch use int8
+        // products; tests/vectors/mapgen_learned_good.json), any thread count.
+        {
+            std::string good[2];
+            for (int i = 0; i < 2 && m; ++i) {
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_GOOD, i == 0 ? 1 : 3, nullptr,
+                                                                 nullptr, err, sizeof err);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                std::vector<uint16_t> t(64 * 64);
+                om_mapgen_get_tiles(r, t.data(), 64 * 64);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx",
+                              static_cast<unsigned long long>(hashGrid(std::vector<int>(t.begin(), t.end()))));
+                good[i] = hx;
+                if (i == 0) std::printf("  good (float network): hash %s\n", hx);
+                om_mapgen_result_free(r);
+            }
+            CHECK(good[0] == good[1]);
+            CHECK(good[0] == "e63cee842ce95947");
+        }
         // The template with all additions (tests/vectors/mapgen_learned_full.json), 128 x 128.
         {
             om_mapgen_settings* f = om_mapgen_settings_create("learned");
@@ -589,7 +724,7 @@ int main(int argc, char** argv) {
                 om_mapgen_result_free(r);
             }
             CHECK(full[0] == full[1]);
-            CHECK(full[0] == "394c43ade7da8a3d");
+            CHECK(full[0] == "bf875838acda6874");
             // A gradient: flat sand in the north, rugged in the south.
             om_mapgen_set(f, "gradient", 1);
             om_mapgen_set(f, "gradient_ground_start", 2);
@@ -614,17 +749,142 @@ int main(int argc, char** argv) {
             }
             om_mapgen_settings_free(f);
         }
-        // Sketch only: no tiles, a sketch with walls.
-        om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, 0, nullptr, nullptr, err, sizeof err);
-        CHECK(r != nullptr && om_mapgen_width(r) == 0);
-        if (r) {
-            std::vector<uint8_t> walls(32 * 32), grounds(32 * 32);
-            CHECK(om_mapgen_get_sketch(r, walls.data(), grounds.data(), 32 * 32) == 32 * 32);
-            int any = 0;
-            for (uint8_t w : walls) any += w > 0 && w <= 8;
-            CHECK(any > 0);
+        // Painted in map chunks (a side over 256 cells: 128-cell fill chunks,
+        // repairs spot by spot in parallel; tests/vectors/mapgen_learned_chunks.json):
+        // the same map for any thread count.
+        {
+            om_mapgen_settings* f = om_mapgen_settings_create("learned");
+            om_mapgen_set(f, "width", 320);
+            om_mapgen_set(f, "height", 64);
+            om_mapgen_set(f, "spawns", 2);
+            om_mapgen_set_seed(f, 3);
+            const int threads[] = {1, 3, 29};
+            std::string chunks[3];
+            for (int i = 0; i < 3 && m; ++i) {
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, f, OM_LEARNED_FAST, threads[i], nullptr, nullptr,
+                                                                 err, sizeof err);
+                CHECK(r != nullptr);
+                if (!r) continue;
+                std::vector<uint16_t> t(320 * 64);
+                om_mapgen_get_tiles(r, t.data(), 320 * 64);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx",
+                              static_cast<unsigned long long>(hashGrid(std::vector<int>(t.begin(), t.end()))));
+                chunks[i] = hx;
+                if (i == 0)
+                    std::printf("  chunks 320x64: passable %.3f, unknown pairs %.0f, hash %s\n", om_mapgen_stat(r, "passable"),
+                                om_mapgen_stat(r, "unknown_pairs"), hx);
+                om_mapgen_result_free(r);
+            }
+            CHECK(chunks[0] == chunks[1] && chunks[0] == chunks[2]);
+            CHECK(chunks[0] == "f80ea4b30d036a00");
+            om_mapgen_settings_free(f);
         }
-        om_mapgen_result_free(r);
+        // Sketch only: no tiles, a sketch with walls. Golden sketch
+        // (tests/vectors/mapgen_learned_sketch.json): hash over wall + 16 * ground
+        // per sketch cell, the same for any thread count; another seed gives another sketch.
+        {
+            std::string sketches[3];
+            for (int i = 0; i < 3 && m; ++i) {
+                om_mapgen_set_seed(s, i == 2 ? 9 : 3);
+                om_mapgen_result* r = om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, i == 0 ? 1 : 3, nullptr,
+                                                                 nullptr, err, sizeof err);
+                CHECK(r != nullptr && om_mapgen_width(r) == 0);
+                if (!r) continue;
+                std::vector<uint8_t> walls(32 * 32), grounds(32 * 32);
+                CHECK(om_mapgen_get_sketch(r, walls.data(), grounds.data(), 32 * 32) == 32 * 32);
+                int any = 0;
+                std::vector<int> cells;
+                for (size_t c = 0; c < walls.size(); ++c) {
+                    any += walls[c] > 0 && walls[c] <= 8;
+                    CHECK(walls[c] <= 8 && grounds[c] <= 4);
+                    cells.push_back(walls[c] + 16 * grounds[c]);
+                }
+                CHECK(any > 0);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(hashGrid(cells)));
+                sketches[i] = hx;
+                om_mapgen_result_free(r);
+            }
+            om_mapgen_set_seed(s, 3);
+            std::printf("  sketch: seed 3 hash %s, seed 9 hash %s\n", sketches[0].c_str(), sketches[2].c_str());
+            CHECK(sketches[0] == sketches[1]);
+            CHECK(sketches[0] != sketches[2]);
+            CHECK(sketches[0] == "d54418685f4d8256");
+        }
+        // Painting from a finished sketch (om_mapgen_paint_learned) gives the same
+        // map as om_mapgen_generate_learned, bit for bit (the golden hashes above);
+        // the sketch keeps working, a sketch of the other networks is drawn again.
+        {
+            auto tileHash = [&](om_mapgen_result* r) {
+                const int w = om_mapgen_width(r), h = om_mapgen_height(r);
+                std::vector<uint16_t> t(size_t(w) * size_t(h));
+                om_mapgen_get_tiles(r, t.data(), w * h);
+                char hx[17];
+                std::snprintf(hx, sizeof hx, "%016llx",
+                              static_cast<unsigned long long>(hashGrid(std::vector<int>(t.begin(), t.end()))));
+                return std::string(hx);
+            };
+            auto paint = [&](om_mapgen_settings* st, om_mapgen_result* sk, int quality, int threads) {
+                om_mapgen_result* r = om_mapgen_paint_learned(p, m, st, sk, quality, threads, nullptr, nullptr, err,
+                                                              sizeof err);
+                CHECK(r != nullptr);
+                std::string hx = r ? tileHash(r) : std::string("failed: ") + err;
+                om_mapgen_result_free(r);
+                return hx;
+            };
+            om_mapgen_result* fastSketch =
+                m ? om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH, 1, nullptr, nullptr, err, sizeof err) : nullptr;
+            om_mapgen_result* goodSketch = m ? om_mapgen_generate_learned(p, m, s, OM_LEARNED_SKETCH_GOOD, 3, nullptr,
+                                                                          nullptr, err, sizeof err)
+                                             : nullptr;
+            CHECK(fastSketch != nullptr && goodSketch != nullptr);
+            if (fastSketch && goodSketch) {
+                CHECK(om_mapgen_sketch_quality(fastSketch) == OM_LEARNED_SKETCH);
+                CHECK(om_mapgen_sketch_quality(goodSketch) == OM_LEARNED_SKETCH_GOOD);
+                CHECK(om_mapgen_width(goodSketch) == 0 && om_mapgen_sketch_size(goodSketch, nullptr, nullptr) == 32 * 32);
+                const std::string fast1 = paint(s, fastSketch, OM_LEARNED_FAST, 3);
+                const std::string fast2 = paint(nullptr, fastSketch, OM_LEARNED_FAST, 1);   // again, own settings
+                const std::string good1 = paint(s, goodSketch, OM_LEARNED_GOOD, 1);
+                const std::string good2 = paint(s, fastSketch, OM_LEARNED_GOOD, 3);       // int8 sketch: drawn again
+                std::printf("  painted from the sketch: fast %s, good %s\n", fast1.c_str(), good1.c_str());
+                CHECK(fast1 == "f93ee75a0eb2059e" && fast2 == fast1);
+                CHECK(good1 == "e63cee842ce95947" && good2 == good1);
+                // Other settings than the sketch's are refused; a painted map holds no sketch.
+                om_mapgen_set_seed(s, 4);
+                CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, nullptr, nullptr, err,
+                                              sizeof err) == nullptr && err[0] != '\0');
+                om_mapgen_set_seed(s, 3);
+                CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_SKETCH, 1, nullptr, nullptr, err,
+                                              sizeof err) == nullptr);
+                om_mapgen_result* painted =
+                    om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, nullptr, nullptr, err, sizeof err);
+                CHECK(painted != nullptr && om_mapgen_sketch_quality(painted) == -1);
+                CHECK(om_mapgen_paint_learned(p, m, s, painted, OM_LEARNED_FAST, 1, nullptr, nullptr, err, sizeof err) ==
+                      nullptr);
+                om_mapgen_result_free(painted);
+                CHECK(om_mapgen_paint_learned(p, m, s, nullptr, OM_LEARNED_FAST, 1, nullptr, nullptr, err, sizeof err) ==
+                      nullptr);
+                auto stopNow = [](double, void*) -> int { return 1; };
+                CHECK(om_mapgen_paint_learned(p, m, s, fastSketch, OM_LEARNED_FAST, 1, stopNow, nullptr, err,
+                                              sizeof err) == nullptr);
+                CHECK(std::string(err) == "cancelled");
+            }
+            om_mapgen_result_free(fastSketch);
+            om_mapgen_result_free(goodSketch);
+            // The template with all additions (volcano sites, lava, height plan in the sketch), 128 x 128.
+            om_mapgen_settings* f = om_mapgen_settings_create("learned");
+            om_mapgen_set(f, "width", 128);
+            om_mapgen_set(f, "height", 128);
+            om_mapgen_set(f, "spawns", 2);
+            om_mapgen_set_seed(f, 3);
+            om_mapgen_result* fs =
+                m ? om_mapgen_generate_learned(p, m, f, OM_LEARNED_SKETCH, 8, nullptr, nullptr, err, sizeof err) : nullptr;
+            CHECK(fs != nullptr);
+            if (fs) CHECK(paint(f, fs, OM_LEARNED_FAST, 2) == "bf875838acda6874");
+            om_mapgen_result_free(fs);
+            om_mapgen_settings_free(f);
+        }
         // Cancel from the progress callback.
         auto stop = [](double, void*) -> int { return 1; };
         CHECK(om_mapgen_generate_learned(p, m, s, OM_LEARNED_FAST, 0, stop, nullptr, err, sizeof err) == nullptr);

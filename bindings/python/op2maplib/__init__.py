@@ -8,6 +8,7 @@ Loads the op2maplib shared library and wraps its C API
                 draw cliffs
     Regions   - connected passable regions of a map (enclosed areas)
     MapGenerator / GeneratedMap - generate a whole map from a seed
+    place_resources / Resource / tile_grounds - ore beacons, magma vents and fumaroles
 
 plus the helpers version() and snap_cliff_point().
 
@@ -55,7 +56,8 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 __all__ = ["LearnedModel", "LearnedQuality", "Profile", "BlendMap", "Change", "TileRole", "CliffSide", "Op2MapLibError", "version",
-           "snap_cliff_point", "Regions", "MapGenerator", "GeneratedMap", "Symmetry", "FeatureKind"]
+           "snap_cliff_point", "Regions", "MapGenerator", "GeneratedMap", "Symmetry", "FeatureKind",
+           "Resource", "ResourceGround", "ResourceKind", "place_resources", "tile_grounds"]
 
 
 class Op2MapLibError(RuntimeError):
@@ -98,6 +100,10 @@ class _Rect(ctypes.Structure):
     """om_rect: a rectangle in cells (x, y of the top-left cell; width, height)."""
     _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32),
                 ("width", ctypes.c_int32), ("height", ctypes.c_int32)]
+
+
+class _Resource(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_int32) for n in ("kind", "x", "y", "yield_", "variant", "sides", "spawn")]
 
 
 class _Change(ctypes.Structure):
@@ -196,6 +202,7 @@ def _load():
         "om_cliff_draw": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
                                          ctypes.c_int, ctypes.c_double, ctypes.c_uint64]),
         "om_cliff_last_stage": (ctypes.c_int, [P]),
+        "om_cliff_close_cut": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint64]),
         "om_cliff_snap_point": (None, [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
                                        ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]),
         "om_regions_op2_flags": (ctypes.c_uint32, [ctypes.c_int32, ctypes.c_int32]),
@@ -239,9 +246,29 @@ def _load():
         "om_mapgen_model_free": (None, [P]),
         "om_mapgen_generate_learned": (P, [P, P, P, ctypes.c_int, ctypes.c_int, _PROGRESS, P,
                                            ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_paint_learned": (P, [P, P, P, P, ctypes.c_int, ctypes.c_int, _PROGRESS, P,
+                                        ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_sketch_quality": (ctypes.c_int, [P]),
+        "om_mapgen_device_used": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64)]),
         "om_mapgen_sketch_size": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32)]),
         "om_mapgen_get_sketch": (ctypes.c_int, [P, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
                                                 ctypes.c_int32]),
+        "om_resource_settings_create": (P, []),
+        "om_resource_settings_free": (None, [P]),
+        "om_resource_set": (ctypes.c_int, [P, ctypes.c_char_p, ctypes.c_double]),
+        "om_resource_get": (ctypes.c_double, [P, ctypes.c_char_p]),
+        "om_resource_set_seed": (None, [P, ctypes.c_uint64]),
+        "om_resource_tile_grounds": (ctypes.c_int, [P, ctypes.POINTER(_Mapping), ctypes.c_int32,
+                                                    ctypes.POINTER(ctypes.c_uint8)]),
+        "om_resources_place": (P, [ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8),
+                                   ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8),
+                                   ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
+                                   P, ctypes.c_char_p, ctypes.c_size_t]),
+        "om_mapgen_place_resources": (P, [P, P, P, ctypes.c_char_p, ctypes.c_size_t]),
+        "om_resources_free": (None, [P]),
+        "om_resources_count": (ctypes.c_int, [P]),
+        "om_resources_get": (ctypes.c_int, [P, ctypes.c_int, ctypes.POINTER(_Resource)]),
+        "om_resources_stat": (ctypes.c_double, [P, ctypes.c_char_p]),
     }
     for name, (res, args) in sig.items():
         fn = getattr(lib, name)
@@ -567,6 +594,35 @@ class BlendMap:
             raise Op2MapLibError("invalid cliff input")
         return self._changes(n)
 
+    def close_cliff_cut(self, removed, seed: int = 0) -> list[Change]:
+        """Closes cut wall ends after ground was painted across a cliff (om_cliff_close_cut).
+
+        Args:
+            removed: width*height flags, row by row (a sequence, bytes or a
+                numpy array): nonzero = the cell was a cliff before the
+                stroke and is ground now.
+            seed:    seed for blending the cells that become ground.
+
+        Returns:
+            The changes to apply to your map: re-solved cliff tiles first,
+            then the blended ground of cliff cells that keep no rock (where a
+            cut cannot be closed as it is, the wall end recedes by up to two
+            cells). Empty if there was nothing to close or no solution (the
+            wall stays as is).
+
+        Raises:
+            ValueError:     removed has the wrong size.
+            Op2MapLibError: the library reported an error.
+        """
+        flags = bytes(int(bool(v)) for v in (removed.ravel() if hasattr(removed, "ravel") else removed))
+        if len(flags) != self.width * self.height:
+            raise ValueError("removed needs width*height entries")
+        arr = (ctypes.c_uint8 * len(flags)).from_buffer_copy(flags)
+        n = _lib.om_cliff_close_cut(self._h, arr, ctypes.c_uint64(seed))
+        if n < 0:
+            raise Op2MapLibError("closing the cliff cut failed")
+        return self._changes(n)
+
     @property
     def last_cliff_stage(self) -> int:
         """How the last draw_cliff was solved (om_cliff_last_stage).
@@ -841,38 +897,111 @@ class MapGenerator:
                          progress=None) -> "GeneratedMap":
         """Generates the map with the learned generator (om_mapgen_generate_learned).
 
-        quality: LearnedQuality.SKETCH (only the sketch, no tiles), FAST or GOOD.
-        threads: 0 = automatic; the map does not depend on it. progress: called
-        with the painted fraction 0..1; return False to cancel. Width and height
-        must be multiples of 8.
+        quality: LearnedQuality.SKETCH / SKETCH_GOOD (only the sketch, no tiles),
+        FAST or GOOD. threads: 0 = automatic; the map does not depend on it.
+        progress: called with the painted fraction 0..1; return False to cancel.
+        Width and height must be multiples of 8. To show the sketch first and
+        paint it afterwards without drawing it twice, use sketch_learned().
 
         Raises:
             Op2MapLibError: bad settings, or cancelled; the message says why.
         """
-        err = ctypes.create_string_buffer(512)
-        failure = []
-
-        def report(fraction, _user):
-            if progress is None:
-                return 0
-            try:
-                return 1 if progress(fraction) is False else 0
-            except BaseException as e:   # stop the native call, raise afterwards
-                failure.append(e)
-                return 1
-        cb = _PROGRESS(report)
-        h = _lib.om_mapgen_generate_learned(profile._h, model._h, self._h, int(quality), int(threads), cb,
-                                            None, err, len(err))
-        if failure:
-            if h:
-                _lib.om_mapgen_result_free(h)
-            raise failure[0]
-        if not h:
-            raise Op2MapLibError(f"could not generate map: {err.value.decode(errors='replace')}")
+        h = _run_learned(progress, lambda cb, err: _lib.om_mapgen_generate_learned(
+            profile._h, model._h, self._h, int(quality), int(threads), cb, None, err, len(err)))
         try:
             return GeneratedMap._from_handle(h, profile.ground_count)
         finally:
             _lib.om_mapgen_result_free(h)
+
+    def sketch_learned(self, profile: Profile, model: "LearnedModel", quality: int = 1, threads: int = 0,
+                       progress=None) -> "LearnedSketch":
+        """Draws only the sketch of the learned generator and keeps it for painting.
+
+        quality: the quality the map will be painted with, LearnedQuality.FAST
+        (int8 networks, the same as SKETCH) or GOOD (float networks, SKETCH_GOOD).
+        LearnedSketch.paint() then paints the same map as generate_learned() with
+        these settings, without drawing the sketch again. Close the sketch (or use
+        it in a with block) to free it early.
+        """
+        q = LearnedQuality.SKETCH_GOOD if quality in (LearnedQuality.GOOD, LearnedQuality.SKETCH_GOOD) \
+            else LearnedQuality.SKETCH
+        h = _run_learned(progress, lambda cb, err: _lib.om_mapgen_generate_learned(
+            profile._h, model._h, self._h, q, int(threads), cb, None, err, len(err)))
+        return LearnedSketch(h, profile.ground_count)
+
+
+def _run_learned(progress, call):
+    """Runs a learned generator call with a progress callback; returns the result handle."""
+    err = ctypes.create_string_buffer(512)
+    failure = []
+
+    def report(fraction, _user):
+        if progress is None:
+            return 0
+        try:
+            return 1 if progress(fraction) is False else 0
+        except BaseException as e:   # stop the native call, raise afterwards
+            failure.append(e)
+            return 1
+    cb = _PROGRESS(report)
+    h = call(cb, err)
+    if failure:
+        if h:
+            _lib.om_mapgen_result_free(h)
+        raise failure[0]
+    if not h:
+        raise Op2MapLibError(f"could not generate map: {err.value.decode(errors='replace')}")
+    return h
+
+
+class LearnedSketch:
+    """A finished sketch of the learned generator (MapGenerator.sketch_learned()).
+
+    sketch is a GeneratedMap without tiles (sketch_walls, sketch_grounds, ...);
+    quality is LearnedQuality.SKETCH (for FAST) or SKETCH_GOOD (for GOOD).
+    paint() paints the map from it (om_mapgen_paint_learned), as often as wanted.
+    """
+
+    def __init__(self, handle, ground_count: int):
+        self._h = handle
+        self.sketch = GeneratedMap._from_handle(handle, ground_count)
+        self.quality = _lib.om_mapgen_sketch_quality(handle)
+
+    def paint(self, profile: Profile, model: "LearnedModel", quality: int | None = None, threads: int = 0,
+              progress=None, settings: "MapGenerator | None" = None) -> "GeneratedMap":
+        """Paints the map from this sketch: the same map as generate_learned() gives.
+
+        quality: LearnedQuality.FAST or GOOD; None = the one the sketch was drawn
+        for. A sketch drawn for the other quality is drawn again first.
+        settings: None = the sketch's own; a MapGenerator given must have the
+        same settings, else Op2MapLibError.
+        """
+        if not self._h:
+            raise Op2MapLibError("the sketch is closed")
+        if quality is None:
+            quality = LearnedQuality.GOOD if self.quality == LearnedQuality.SKETCH_GOOD else LearnedQuality.FAST
+        h = _run_learned(progress, lambda cb, err: _lib.om_mapgen_paint_learned(
+            profile._h, model._h, settings._h if settings is not None else None, self._h, int(quality),
+            int(threads), cb, None, err, len(err)))
+        try:
+            return GeneratedMap._from_handle(h, profile.ground_count)
+        finally:
+            _lib.om_mapgen_result_free(h)
+
+    def close(self) -> None:
+        """Frees the native sketch. Safe to call more than once."""
+        if getattr(self, "_h", None):
+            _lib.om_mapgen_result_free(self._h)
+            self._h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
 
 
 class LearnedQuality:
@@ -880,6 +1009,7 @@ class LearnedQuality:
     SKETCH = 0   # only the sketch, about a second
     FAST = 1     # 6 painting rounds
     GOOD = 2     # 24 painting rounds, about 1.5x slower
+    SKETCH_GOOD = 3   # only the sketch, with the float networks quality GOOD paints from
 
 
 class LearnedModel:
@@ -934,6 +1064,11 @@ class GeneratedMap:
     sketch_height: int = 0
     sketch_walls: list[int] | None = None
     sketch_grounds: list[int] | None = None
+    # Learned generator: where its networks ran in this call (om_mapgen_device_used):
+    # 2 GPU, 1 CPU only, 0 no network (other generators); runs on each.
+    device_used: int = 0
+    gpu_runs: int = 0
+    cpu_runs: int = 0
 
     @classmethod
     def _from_handle(cls, h, ground_count: int) -> "GeneratedMap":
@@ -968,6 +1103,150 @@ class GeneratedMap:
             wb, gb = (ctypes.c_uint8 * sn)(), (ctypes.c_uint8 * sn)()
             _lib.om_mapgen_get_sketch(h, wb, gb, sn)
             walls, grounds = list(wb), list(gb)
+        gr, cr = ctypes.c_int64(), ctypes.c_int64()
+        dev = _lib.om_mapgen_device_used(h, ctypes.byref(gr), ctypes.byref(cr))
         return cls(w, ht, list(tiles), list(cells), lists[0], lists[1], zones, stats,
                    shares, feats, [_lib.om_mapgen_feature_report(h, k) for k in range(5)],
-                   sw.value, sh.value, walls, grounds)
+                   sw.value, sh.value, walls, grounds, dev, gr.value, cr.value)
+
+
+# --- Resources ------------------------------------------------------------------
+
+class ResourceKind:
+    """Resource kinds (om_resource_kind)."""
+    COMMON_ORE = 0   # mining beacon, common ore
+    RARE_ORE = 1     # mining beacon, rare ore
+    MAGMA_VENT = 2   # for a Magma Well
+    FUMAROLE = 3     # for a Geothermal Plant
+
+
+class ResourceGround:
+    """Ground bits per cell for the resource rules (om_resource_ground); 0 = unknown."""
+    MUD = 1
+    ROCK = 2          # the profile also files the plain lava rock tiles here
+    SAND = 4
+    LAVA_ROCK = 8     # lava rock and its transitions to rock
+    VEGETATION = 16
+    SNOW = 32
+
+
+def tile_grounds(profile: "Profile", mappings) -> list[int]:
+    """Ground bits (ResourceGround) per entry of a tile mapping table
+    (om_resource_tile_grounds); mappings are (tileset name, image) pairs, e.g.
+    Profile.standard_mapping(). A cell's ground is the entry of its mapping index."""
+    maps = list(mappings)
+    if not maps:
+        return []
+    names = [str(n).encode() for n, _ in maps]   # kept alive during the call
+    arr = (_Mapping * len(maps))(*[_Mapping(n, int(img)) for n, (_, img) in zip(names, maps)])
+    out = (ctypes.c_uint8 * len(maps))()
+    _lib.om_resource_tile_grounds(profile._h, arr, len(maps), out)
+    return list(out)
+
+
+@dataclass
+class Resource:
+    """One placed site (om_resource).
+
+    yield_: Outpost 2 bar yield of a beacon, 0 = 3 bars, 1 = 2 bars, 2 = 1 bar,
+    -1 = left to the game or mission (vents and fumaroles always -1).
+    variant: beacon variant 0..2, -1 = left to the game.
+    sides: bit 0 = the 2x1 building fits on (x-1, x), bit 1 = on (x, x+1).
+    spawn: the spawn this site was placed for ("fair"), else -1.
+    """
+    kind: int
+    x: int
+    y: int
+    yield_: int
+    variant: int
+    sides: int
+    spawn: int
+
+
+_RESOURCE_STATS = ("wanted_common", "wanted_rare", "wanted_vents", "wanted_fumaroles", "placed_common",
+                   "placed_rare", "placed_vents", "placed_fumaroles", "missing", "spawns_connected",
+                   "fair_missing", "fair_spread")
+
+
+def place_resources(width: int, height: int, cell_types, spawns=(), blocked=None, seed: int = 1,
+                    grounds=None, **settings: float) -> tuple[list[Resource], dict[str, float]]:
+    """Places ore beacons, magma vents and fumaroles (om_resources_place).
+
+    Every site is reachable from every spawn and has room for its 2x1
+    building with a one-cell border (see op2maplib.h for the rules).
+
+    Args:
+        width, height: map size in cells.
+        cell_types: width*height Outpost 2 cell types, row by row.
+        spawns: (x, y) start positions; the sites lie in the first one's region.
+        blocked: width*height values, nonzero = no building here (lava-possible
+            cells, ...), or None.
+        grounds: width*height ground bits (ResourceGround, see tile_grounds),
+            or None = no ground rule. With them magma vents and their Magma
+            Well lie on rock or lava rock only and fumaroles with their
+            Geothermal Plant never on sand.
+        seed: same input, settings and seed = same sites.
+        settings: numeric settings by key (ore_count=12, fair=0, ...).
+
+    Returns:
+        (sites, stats) with the statistics of om_resources_stat.
+
+    Raises:
+        Op2MapLibError: bad input or an unknown setting.
+    """
+    n = width * height
+    cells = (ctypes.c_uint8 * n)(*cell_types)
+    blk = (ctypes.c_uint8 * n)(*[1 if b else 0 for b in blocked]) if blocked is not None else None
+    gr = (ctypes.c_uint8 * n)(*grounds) if grounds is not None else None
+    sp = list(spawns)
+    xy = (ctypes.c_int32 * (2 * max(1, len(sp))))(*[v for p in sp for v in p])
+    st = _lib.om_resource_settings_create()
+    try:
+        for k, v in settings.items():
+            if _lib.om_resource_set(st, k.encode(), float(v)) != 0:
+                raise Op2MapLibError(f"unknown resource setting: {k}")
+        _lib.om_resource_set_seed(st, seed)
+        err = ctypes.create_string_buffer(512)
+        h = _lib.om_resources_place(width, height, cells, blk, gr, xy, len(sp), st, err, len(err))
+        if not h:
+            raise Op2MapLibError(f"could not place resources: {err.value.decode(errors='replace')}")
+        try:
+            out = []
+            r = _Resource()
+            for i in range(_lib.om_resources_count(h)):
+                _lib.om_resources_get(h, i, ctypes.byref(r))
+                out.append(Resource(r.kind, r.x, r.y, r.yield_, r.variant, r.sides, r.spawn))
+            stats = {k: _lib.om_resources_stat(h, k.encode()) for k in _RESOURCE_STATS}
+            return out, stats
+        finally:
+            _lib.om_resources_free(h)
+    finally:
+        _lib.om_resource_settings_free(st)
+
+
+def _generated_place_resources(self, profile: "Profile | None", seed: int = 1, **settings: float):
+    """Places resources on this map (as om_mapgen_place_resources): its cell
+    types and spawns, with its lava-possible zones and the cells within 2 of
+    a volcano blocked, the grounds from its tiles through `profile` (the one
+    it was generated with; None = no ground rule). Pass the map's seed so the
+    sites follow it. Returns (sites, stats) as place_resources()."""
+    w, h = self.width, self.height
+    grounds = None
+    if profile is not None:
+        per = tile_grounds(profile, profile.standard_mapping())
+        grounds = [per[t] if 0 <= t < len(per) else 0 for t in self.tiles]
+    blocked = [0] * (w * h)
+    for zone in self.lava_zones:
+        for x, y in zone:
+            if 0 <= x < w and 0 <= y < h:
+                blocked[y * w + x] = 1
+    for vx, vy in self.volcanoes:
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                x, y = vx + dx, vy + dy
+                if 0 <= x < w and 0 <= y < h:
+                    blocked[y * w + x] = 1
+    return place_resources(w, h, self.cell_types, self.spawns, blocked, seed, grounds, **settings)
+
+
+GeneratedMap.place_resources = _generated_place_resources

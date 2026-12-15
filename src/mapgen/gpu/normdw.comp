@@ -1,0 +1,35 @@
+#version 450
+// GroupNorm (NormOf: (s - m) * sc + sh) and depthwise 5x5, padding 2, terms
+// in (ky, kx) order on top of the bias; outside the plane the term is k * 0.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer D { float d[]; };
+layout(std430, binding = 2) readonly buffer AW { float aw[]; };
+layout(std430, binding = 3) readonly buffer AB { float ab[]; };
+layout(std430, binding = 4) readonly buffer N { float nm[]; };   // m, sc, sh per channel
+layout(push_constant) uniform PC { uint P, lvl, C; } pc;   // P of all windows
+
+void main() {
+    const uint P = pc.P, p = gl_GlobalInvocationID.x, c = gl_WorkGroupID.y;
+    if (p >= P) return;
+    const uint wi = winOf(pc.lvl, p);
+    const uvec3 wn = winAt(pc.lvl, wi);
+    const uint H = wn.y, Wd = wn.z, lp = p - wn.x, ni = 3u * (wi * pc.C + c);
+    const int y = int(lp / Wd), x0 = int(lp % Wd);
+    const float m = nm[ni], sc = nm[ni + 1u], sh = nm[ni + 2u];
+    precise float a = ab[c];
+    for (int ky = 0; ky < 5; ++ky)
+        for (int kx = 0; kx < 5; ++kx) {
+            const int yy = y + ky - 2, xx = x0 + kx - 2;
+            float v = 0.0;
+            if (yy >= 0 && yy < int(H) && xx >= 0 && xx < int(Wd)) {
+                precise float f = (x[c * P + wn.x + uint(yy) * Wd + uint(xx)] - m) * sc + sh;
+                v = f;
+            }
+            precise float t = aw[c * 25u + uint(ky * 5 + kx)] * v;
+            a = a + t;
+        }
+    d[c * P + p] = a;
+}
