@@ -17,7 +17,7 @@
 // same number the Windows DLL version resource uses; the fallback is for builds
 // that do not go through CMake.
 #ifndef OM_VERSION_STRING
-#define OM_VERSION_STRING "0.4.0"
+#define OM_VERSION_STRING "0.4.1"
 #endif
 
 using om::setError;
