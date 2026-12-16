@@ -13,8 +13,12 @@
 #include <memory>
 #include <new>
 
-// Returned by om_version. Keep in step with project(VERSION) in CMakeLists.txt.
-#define OM_VERSION_STRING "0.3.5"
+// Returned by om_version. CMake passes project(VERSION) from CMakeLists.txt, the
+// same number the Windows DLL version resource uses; the fallback is for builds
+// that do not go through CMake.
+#ifndef OM_VERSION_STRING
+#define OM_VERSION_STRING "0.4.0"
+#endif
 
 using om::setError;
 

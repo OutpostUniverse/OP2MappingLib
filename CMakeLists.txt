@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(op2maplib VERSION 0.3.5 LANGUAGES CXX)
+project(op2maplib VERSION 0.4.0 LANGUAGES CXX)
 
 # op2maplib - reusable map-editing algorithms for Outpost 2 map tools, with a
 # plain C API (include/op2maplib/op2maplib.h) for use from any language.
@@ -8,8 +8,8 @@ project(op2maplib VERSION 0.3.5 LANGUAGES CXX)
 #   op2maplib        the library (shared by default, see OP2MAPLIB_BUILD_SHARED)
 #   op2maplib_tests  C++ tests, run by ctest with profiles/op2.json
 #
-# The project VERSION also feeds the Windows DLL version resource; keep it in
-# step with OM_VERSION_STRING in src/api.cpp.
+# The project VERSION is the library version: om_version() and the Windows DLL
+# version resource both take it from here.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -71,6 +71,7 @@ else()
     add_library(op2maplib STATIC ${OP2MAPLIB_SOURCES})
     target_compile_definitions(op2maplib PUBLIC OP2MAPLIB_STATIC)
 endif()
+set_property(SOURCE src/api.cpp APPEND PROPERTY COMPILE_DEFINITIONS OM_VERSION_STRING="${PROJECT_VERSION}")
 
 if(OP2MAPLIB_GPU)
     find_path(OP2MAPLIB_VULKAN_INCLUDE vulkan/vulkan.h)
