@@ -5,7 +5,8 @@
 # Windows (x64, x86): CMake build, C++ tests, Python tests, .NET tests. The
 #   .NET tests run against the DLL built here (copied over the committed one
 #   in the runner's checkout only).
-# Linux, macOS: CMake build, C++ tests, Python tests.
+# Linux: CMake build, C++ tests, Python tests. (macOS is not built in CI: its
+#   hosted runners were not being assigned, which blocked releases.)
 #
 # Every job reproduces the same golden hashes (tests/vectors/), so this also
 # checks that results are identical across platforms and architectures.
@@ -110,7 +111,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
 

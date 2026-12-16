@@ -81,7 +81,7 @@ Modules:
 | `tools/build-native.ps1` | Builds and tests the 32-bit and 64-bit DLLs and refreshes `bindings/dotnet/native/`. |
 | `tools/compile-check.bat` | Compiles single source files with MSVC (`/W4 /WX`, no linking), for quick checks while editing. |
 | `tests/` | C++ tests, and shared test vectors every binding must reproduce. |
-| `.github/workflows/build.yml` | CI: build and test on Windows (x64, x86), Linux and macOS; checksums, attestations and releases. |
+| `.github/workflows/build.yml` | CI: build and test on Windows (x64, x86) and Linux; checksums, attestations and releases. |
 | `LICENSE` | MIT licence of this library. |
 | `THIRD-PARTY-NOTICES.md` | Licence of the OP2MissionBuilder code this library is ported from. |
 
@@ -135,7 +135,7 @@ next to `OP2Mapper.exe`.
 
 `.github/workflows/build.yml` builds the library from source on every push and
 pull request and runs all tests: Windows x64 and x86 (C++, Python, .NET),
-Linux and macOS (C++, Python). Every job must reproduce the same golden hashes.
+Linux (C++, Python). Every job must reproduce the same golden hashes.
 
 Each Windows build is kept as an artifact with its SHA-256 sum, and builds
 outside pull requests get a GitHub build-provenance attestation. A version tag

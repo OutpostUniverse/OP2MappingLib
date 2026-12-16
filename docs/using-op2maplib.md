@@ -477,8 +477,8 @@ python -I bindings/python/tests/test_regions.py "path/to/Outpost 2/OPU/base/maps
 `tools\compile-check.bat file.cpp ...` compiles single files with MSVC
 (`/W4 /WX /permissive-`) without linking — handy while editing.
 
-CI (`.github/workflows/build.yml`) runs all of this on Windows x64/x86, Linux
-and macOS for every push and pull request. MSVC accepts some things GCC and
+CI (`.github/workflows/build.yml`) runs all of this on Windows x64/x86 and
+Linux for every push and pull request. MSVC accepts some things GCC and
 Clang reject (a type and a function with the same name, a missing standard
 include), so a green Windows build alone is not enough.
 
