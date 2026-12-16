@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
         char hex[17];
         std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(hashGrid(t1)));
         std::printf("  golden map hash: %s, %d cliff cells\n", hex, cliffCells);
-        CHECK(std::string(hex) == "6c45f417758ec9c7");
+        CHECK(std::string(hex) == "54a3c357cad3b8f2");
 
         // Mountains, gorges, valleys and plateaus (tests/vectors/mapgen_mountains.json):
         // closed mountains, reachable plateaus, same seed = same map.
@@ -516,7 +516,7 @@ int main(int argc, char** argv) {
                 CHECK(om_mapgen_stat(r, "mountains") >= 1 && om_mapgen_stat(r, "mountains_leaky") == 0);
                 CHECK(om_mapgen_stat(r, "plateaus") == 1 && om_mapgen_stat(r, "plateaus_unreachable") == 0);
                 CHECK(om_mapgen_stat(r, "build_mountain") < 0.1);
-                CHECK(std::string(hex) == "683ac10cc3dfc740");
+                CHECK(std::string(hex) == "d1d5a500e59dccde");
             }
             om_mapgen_result_free(r);
             // Classic cliffs as a world cutout cross the map edge.

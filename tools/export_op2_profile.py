@@ -147,6 +147,14 @@ def read_map_mappings(path: Path) -> tuple[list[str], list[tuple[int, int]]]:
 
 MIN_USAGE = 20                 # TileModel.MINDEST_NUTZUNG
 FAST_PASSIBLE_1 = 0            # cellFastPassible1 (Outpost 2 CellType enum)
+# Rock images 32-65 of well0004 are a darker, lava-flow rock. The stock maps lay
+# it in patches behind the roctola3 border (85-87% of a dark tile's neighbours
+# are dark), and missions mark lava-possible mostly over it (in p11: 58% of dark
+# rock against 18% of light rock). Rock is still read as rock, but a fill picks
+# each cell on its own, so as plain tiles they show up as isolated dark squares
+# and as lava-flow rock where no lava goes.
+DARK_ROCK_TILESET = "well0004"
+DARK_ROCK_IMAGES = range(32, 66)
 GROUND_NAMES = {"mud": "Mud", "roc": "Rock", "san": "Sand", "sno": "Snow",
                 "lav": "Lava", "veg": "Vegetation"}
 
@@ -532,10 +540,12 @@ def main(argv: list[str]) -> int:
             continue
         g = ground_ids[family_of[t]]
         placeable = (usage.get(t, 0) >= MIN_USAGE and t not in deco)
+        ts, img = tile_ref(t)
+        if g == "roc" and tilesets[ts] == DARK_ROCK_TILESET and img in DARK_ROCK_IMAGES:
+            placeable = False       # classified as rock, never placed by a fill
         role = "plain" if placeable else "ground"
         if placeable:
             plain_counts[g] += 1
-        ts, img = tile_ref(t)
         tiles_out.append({
             "ts": ts, "img": img, "role": role, "ground": g,
             "w": int(usage.get(t, 0)), "cell": default_cell.get(t),

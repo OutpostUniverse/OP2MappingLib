@@ -5,5 +5,5 @@
   "settings": {"width": 64, "height": 64, "cliffs": 0.25, "spawns": 2},
   "seed": 1234,
   "features": [{"kind": 1, "where": "c", "to": "", "size": 0.6, "lava": false}],
-  "fnv1a64": "6c45f417758ec9c7"
+  "fnv1a64": "54a3c357cad3b8f2"
 }
