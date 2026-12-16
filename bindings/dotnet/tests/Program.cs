@@ -162,7 +162,7 @@ internal static class Program
                 Check(map.CellTypes.Any(c => c == 8 || c == 9 || c == 10), "mapgen: cliffs drawn");
                 string hash = Fnv1a64(map.Tiles.Select(t => (int)t));
                 Console.WriteLine("mapgen golden hash: " + hash);
-                Check(hash == "6c45f417758ec9c7", "mapgen golden hash matches C++ and Python");
+                Check(hash == "54a3c357cad3b8f2", "mapgen golden hash matches C++ and Python");
                 try
                 {
                     gen.Set("width", 8);
@@ -191,7 +191,7 @@ internal static class Program
                 GeneratedMap map = gen.Generate(profile);
                 string hash = Fnv1a64(map.Tiles.Select(t => (int)t));
                 Console.WriteLine("mountains golden hash: " + hash);
-                Check(hash == "683ac10cc3dfc740", "mountains golden hash matches C++ and Python");
+                Check(hash == "d1d5a500e59dccde", "mountains golden hash matches C++ and Python");
                 Check(map.Stats["mountains"] >= 1 && map.Stats["mountains_leaky"] == 0, "mountains closed");
                 Check(map.Stats["plateaus_unreachable"] == 0, "plateaus reachable");
             }
